@@ -19,6 +19,7 @@ import io.github.hypercar.iap2.Iap2CallReport
 import io.github.hypercar.iap2.Iap2CallSample
 import io.github.hypercar.iap2.Iap2CallState
 import io.github.hypercar.iap2.Iap2NowPlaying
+import io.github.hypercar.iap2.MiAutoVehicleGps
 import io.github.hypercar.navigation.AmapNotificationParser
 import io.github.hypercar.navigation.HudSourceWrites
 import io.github.hypercar.navigation.NavigationCue
@@ -45,16 +46,19 @@ internal object MiAutoBridge {
     }
 
     fun key(usage: Int): Boolean = active.get()?.key(usage) == true
+    fun vehicleGps(fix: MiAutoVehicleGps) { active.get()?.vehicleGps(fix) }
     fun night(night: Boolean) { active.get()?.night(night) }
     fun audioTaken(taken: Boolean) { active.get()?.audioTaken(taken) }
     fun callSample(): Iap2CallSample {
-        val session = active.get()?.takeIf { it.connected } ?: return Iap2CallSample.Unavailable
-        val call = session.call ?: return Iap2CallSample.Known(Iap2CallState.DISCONNECTED)
-        return Iap2CallSample.Known(call.state, calls = listOf(call)) {
-            session.connected && session.call === call
+        val session = active.get()
+        val startedAt = System.nanoTime() / 1_000_000L
+        val call = session?.linkedCall()
+        return Iap2CallSample.Known(call?.state ?: Iap2CallState.DISCONNECTED,
+            startedAt = startedAt, calls = listOfNotNull(call)) {
+            HyperCarRepo.miAutoSessionActive && active.get() === session && session?.linkedCall() === call
         }
     }
-    fun nowPlaying(): Iap2NowPlaying? = active.get()?.takeIf { it.connected }?.music
+    fun nowPlaying(): Iap2NowPlaying? = active.get()?.takeIf { it.linkedToPhone }?.music
     fun navigation(): NavigationCue? = active.get()?.takeIf { it.connected }?.navigation()
     fun frameGeneration(): Long? = active.get()?.takeIf { it.connected }?.frame()?.generation
     fun startVoice() {
@@ -90,6 +94,8 @@ internal object MiAutoBridge {
         @Volatile var call: Iap2CallReport? = null
             private set
         @Volatile private var linked = false
+        private var lastGpsTimestamp = Long.MIN_VALUE
+        private var lastGpsSentAt = -500L
         @Volatile private var recording = false
         @Volatile private var micStarted = false
         @Volatile private var cue: NavigationCue? = null
@@ -98,6 +104,8 @@ internal object MiAutoBridge {
         @Volatile var music: Iap2NowPlaying? = null
             private set
         val connected: Boolean get() = !closed && active.get() === this && attached && current()
+        val linkedToPhone: Boolean get() = connected && linked
+        fun linkedCall() = call.takeIf { linkedToPhone }
 
         suspend fun open() {
             val intent = Intent().setComponent(ComponentName(packageName, Wire.SERVICE))
@@ -120,7 +128,7 @@ internal object MiAutoBridge {
             remote = null
             music = null
             call = null
-            linked = false
+            updateCarLink(false)
             recording = false
             micStarted = false
             HudSourceWrites.publish { cue = null; image = null }
@@ -171,9 +179,10 @@ internal object MiAutoBridge {
                             name = msg.data.getString("name")?.takeIf(String::isNotBlank))
                     }
                 }
-                Wire.RECORDING -> recording = msg.arg1 != 0
-                Wire.LINK -> linked = msg.arg1 != 0
+                Wire.RECORDING -> recording = linked && msg.arg1 != 0
+                Wire.LINK -> updateCarLink(msg.arg1 != 0)
                 Wire.CLUSTER_FRAME -> HudSourceWrites.publish {
+                    if (!linkedToPhone) return@publish
                     val generation = navigation()?.routeGeneration ?: return@publish
                     val jpeg = msg.data.getByteArray("jpeg")?.takeIf { it.size in 1..Wire.MAX_ARTWORK } ?: return@publish
                     image = Frame(jpeg, generation, SystemClock.elapsedRealtime())
@@ -182,7 +191,7 @@ internal object MiAutoBridge {
             return true
         }
 
-        fun navigation() = cue?.takeIf { SystemClock.elapsedRealtime() - cueAt in 0..90_000L }
+        fun navigation() = cue?.takeIf { linkedToPhone && SystemClock.elapsedRealtime() - cueAt in 0..90_000L }
         fun frame() = image?.takeIf { it.generation == navigation()?.routeGeneration &&
             SystemClock.elapsedRealtime() - it.sampledAt in 0..4_000L }
 
@@ -212,6 +221,35 @@ internal object MiAutoBridge {
             if (data.size !in 2..Wire.MAX_PCM || data.size % 2 != 0 || rate !in 8000..48000) return
             if (!startVoice()) return
             if (recording) sendRaw(Wire.MICROPHONE, rate, data = Bundle().apply { putByteArray("pcm", data) })
+        }
+
+        @Synchronized private fun updateCarLink(connected: Boolean) {
+            linked = connected
+            if (!connected) {
+                recording = false
+                micStarted = false
+                lastGpsTimestamp = Long.MIN_VALUE
+                lastGpsSentAt = -500L
+            }
+        }
+
+        @Synchronized fun vehicleGps(fix: MiAutoVehicleGps) {
+            if (!connected || !linked || fix.timestampMs <= lastGpsTimestamp) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastGpsSentAt < 500) return
+            if (sendRaw(Wire.VEHICLE_GPS, data = Bundle().apply {
+                    putDouble("latitude", fix.latitude)
+                    putDouble("longitude", fix.longitude)
+                    putDouble("altitudeMeters", fix.altitudeMeters)
+                    putDouble("speedMetersPerSecond", fix.speedMetersPerSecond)
+                    putDouble("headingDegrees", fix.headingDegrees)
+                    putInt("satellitesUsed", fix.satellitesUsed)
+                    putLong("timestampMs", fix.timestampMs)
+                    putLong("sentAtMs", now)
+                })) {
+                lastGpsTimestamp = fix.timestampMs
+                lastGpsSentAt = now
+            }
         }
 
         fun key(usage: Int) = linked && send(Wire.KEY, usage)

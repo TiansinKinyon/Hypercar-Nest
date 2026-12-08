@@ -18,6 +18,8 @@ internal object CarLinkBridge {
     const val LINK = 11
     const val CALL = 12
     const val AUDIO_TAKE = 13
+    const val VEHICLE_GPS = 14
+    const val GPS_MAX_AGE_MS = 2_000L
     const val MAX_PCM = 8192
     const val MAX_ARTWORK = 128 * 1024
 }

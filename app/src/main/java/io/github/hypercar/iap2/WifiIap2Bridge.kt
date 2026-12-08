@@ -106,6 +106,10 @@ object WifiIap2Bridge {
     @Synchronized private fun publishVehicleLocation(worker: Worker, location: Iap2VehicleLocation?) {
         if (active !== worker || worker.closed) return
         liveVehicleLocation.value = location
+        if (location != null && HyperCarRepo.miAutoSessionActive) {
+            location.toMiAutoGps(liveWheelSpeed.value, System.nanoTime() / 1_000_000, System.currentTimeMillis())
+                ?.let(io.github.hypercar.session.MiAutoBridge::vehicleGps)
+        }
         if (location == null || System.nanoTime() / 1_000_000 - location.receivedAtMillis < 2_000) {
             RustCoreBridge.nativePublishCarWithGps(worker.id, location?.carLifeGpsFields(System.currentTimeMillis()))
         }

@@ -87,6 +87,8 @@ object CarUiCaster {
     internal val isYadeaSource: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    // Owned by lifecycle; retained across a media-engine restart until CarPlay disconnects.
+    private var miAutoPackage: String? = null
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
         val displayId: Int, val sampledForMs: Long, val uptime: Long, val state: String,
@@ -101,6 +103,7 @@ object CarUiCaster {
                       current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
+            if (component != null) miAutoPackage = component.packageName
             startLocked(context.applicationContext, ticket, component = component) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
@@ -906,6 +909,25 @@ object CarUiCaster {
         val idleDisplay = if (running && routeInProgress != null)
             MapPreview.idleDisplayAtDisconnect(retired - 1, routeInProgress) else null
         scope.launch { lifecycle.stop(retired) { stopLocked(idleDisplay = idleDisplay) } }
+    }
+
+    internal suspend fun stopMiAutoSession() {
+        val retired = lifecycle.retire()
+        lifecycle.stop(retired) {
+            val packageName = miAutoPackage
+            miAutoPackage = null
+            try {
+                if (packageName != null) {
+                    val result = ShizukuTools.exec(
+                        "am force-stop --user current ${io.github.hypercar.shizuku.shellQuote(packageName)}",
+                        timeoutMs = 4_000,
+                    )
+                    HyperCarRepo.log("MIAUTO: CarPlay disconnect force-stop package=$packageName exit=${result.code}")
+                }
+            } finally {
+                stopLocked()
+            }
+        }
     }
 
     private inline fun release(resource: String, block: () -> Unit) {
