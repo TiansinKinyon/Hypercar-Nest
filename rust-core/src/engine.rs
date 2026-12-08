@@ -91,6 +91,8 @@ pub struct EngineConfig {
     pub microphone_probe: bool,
     #[serde(default)]
     pub self_microphone_asr: bool,
+    #[serde(default)]
+    pub miauto_voice: bool,
     #[serde(skip)]
     pub input_generation: u64,
     #[serde(default)]
@@ -403,6 +405,7 @@ pub async fn run_engine(
                 });
             }
     }
+    let miauto_voice = cfg.miauto_voice;
     let voice_probe = if cfg.carlife_source { None } else { microphone_probe.clone() };
     let key_stop=stop.clone();
     let input_hub=carwith_hub.clone();
@@ -443,6 +446,9 @@ pub async fn run_engine(
                             } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
+                                    if miauto_voice && probe.generation() & 1 == 0 {
+                                        crate::emit_voice_assistant();
+                                    }
                                     probe.toggle();
                                 } else if carwith_voice {
                                     if let Some(hub)=input_hub.as_ref(){voice_auxiliary_input.mark_user_intent();hub.voice_start();}

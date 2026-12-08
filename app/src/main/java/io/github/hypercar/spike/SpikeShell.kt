@@ -101,6 +101,9 @@ object SpikeShell {
     fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = service?.startAudioCapture(owner)
     fun startSplitAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startSplitAudioCapture(owner, navigationUid)
+    fun startTimedAppAudioCapture(owner: IBinder, uid: Int, splitNavigation: Boolean): Array<android.os.ParcelFileDescriptor>? =
+        service?.startTimedAppAudioCapture(owner, uid, splitNavigation)
+
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
     fun stopAudioCapture() { service?.stopAudioCapture() }

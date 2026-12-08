@@ -199,7 +199,17 @@ object WifiIap2Bridge {
             callControlEnabled = callControlEnabled,
             onCallStateWritten = { state -> if (callControlEnabled) HyperCarRepo.noteHfpIap2CallState(id, state.name) },
             onCallCommand = { command, startedAtMillis, current ->
-                callContext?.let { context ->
+                if (HyperCarRepo.miAutoSessionActive) {
+                    if (!closed && current()) {
+                        when (command) {
+                            is Iap2CallCommand.Accept -> if (!command.endAndAccept && (command.id == null || command.id == "miauto"))
+                                io.github.hypercar.session.MiAutoBridge.key(0xb0020)
+                            is Iap2CallCommand.End -> if (command.id == null || command.id == "miauto")
+                                io.github.hypercar.session.MiAutoBridge.key(0xb0026)
+                            else -> Unit
+                        }
+                    }
+                } else callContext?.let { context ->
                     val liveSession = { !closed && current() }
                     if (command is Iap2CallCommand.Dtmf) {
                         Iap2InCallService.dispatchDtmf(context, command, startedAtMillis, liveSession)

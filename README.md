@@ -60,6 +60,22 @@
 
 小米 CarWith 的插件入口是手机「设置 → 更多连接 → CarWith → CarLife 连接」。在此下载并安装 CarLife+ 插件。部分静默入网与蓝牙回连辅助需要 Shizuku 或系统授权。系统 CarLife+ 在不同手机上的启用方式见[使用说明](docs/SYSTEM-CARLIFE-SOURCE.md#使用)。
 
+## MiAuto 与 CarPlay 对接
+
+将两个 APK 安装在同一台 Android 设备上。MiAuto APK 需要包含其 ICCOA SDK。
+在 HyperCar 选择「MiAuto」来源并连接 CarPlay，再从另一台兼容手机的车联入口与 MiAuto 配对。
+车机是否能用仪表、副屏、导航音频与语音，取决于所选档案、车机声明和 MiAuto 的 ICCOA 手机。
+
+| 接口 | 桥接行为 |
+|---|---|
+| CarPlay 主屏和触摸 | MiAuto 主界面全屏，车机触摸交给 MiAuto 和 ICCOA。 |
+| 仪表和 HUD | 导航时从 ICCOA 投屏 Surface 取帧，送入 HyperCar 仪表视频通道。转向文字、道路和距离经独立 HUD 链路发送，箭头只在能识别明确转向时生成。 |
+| 媒体和导航语音 | 按 MiAuto 应用 UID 采集音频。TTS 和助手音频按用途进入导航路由，Android 音频策略不接受分流时尝试单一 MiAuto 混音。 |
+| 控制与状态 | 支持车机旋钮与方向键、播放/暂停/切歌、语音键、接挂电话、地图/媒体/电话入口和日夜模式。媒体信息、封面和 ICCOA 通话状态返回给订阅的车机。 |
+| 车载麦克风 | 使用 HyperCar 已有的 CarPlay 语音识别音频输入，ICCOA 请求录音期间送入 MiAuto 的自定义录音接口。 |
+
+MiAuto 的 ICCOA SDK 只提供一个投屏 Surface，仪表显示的是导航期间的投屏画面。电话专用双向音频、任意进度跳转、拨号与 DTMF、车辆 GPS 与传感器数据没有接入这条桥接链路。
+
 ## 首次连接 CarPlay
 
 1. 安装 HyperCar，打开手机蓝牙和 Wi-Fi，按首页引导授予必需权限。Android 12 / 12L 还需定位权限与定位服务。选择画面来源，并在「设置 → 我的车机 → 车机档案」核对型号。使用自绘 UI 时，先在手机地图和音乐 App 中完成首次设置。 [下载 APK](https://github.com/fw867/hypercar/releases/latest)

@@ -45,6 +45,7 @@ object CarAudioCapture {
         val split: Boolean,
         val timedMedia: Boolean,
         val externalSink: ((ShortArray, Int, Int) -> Unit)?,
+        val appPackage: String?,
     ) {
         val live = AtomicBoolean(true)
         var navigation: NavigationPcmGate? = null
@@ -64,13 +65,13 @@ object CarAudioCapture {
     internal fun navigationCapturePath(): Int = navigationCapturePath
 
     @Synchronized
-    fun start(context: Context, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
+    fun start(context: Context, externalSink: ((ShortArray, Int, Int) -> Unit)? = null, appPackage: String? = null) {
         wanted = true
         pump?.let {
-            if (it.externalSink !== externalSink) {
+            if (it.externalSink !== externalSink || it.appPackage != appPackage) {
                 retireLocked(it)
                 recovery.onCaptureStopped(resetRecovery = true)
-                startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink)
+                startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink, appPackage)
                 return
             }
             // A new native engine has no previous TTS INIT, even if the shell
@@ -80,26 +81,42 @@ object CarAudioCapture {
                 RustCoreBridge.nativeResetNavigationAudio()
             }
             startCallMonitorLocked(it)
-            MusicBridge.onCarAudioReady()
+            if (appPackage == null) MusicBridge.onCarAudioReady()
             return
         }
-        startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink)
+        startLocked(context.applicationContext, recovery.preferSplit(externalSink == null), externalSink, appPackage)
     }
 
-    private fun startLocked(context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int) -> Unit)? = null) {
+    private fun startLocked(
+        context: Context, preferSplit: Boolean, externalSink: ((ShortArray, Int, Int) -> Unit)?,
+        appPackage: String?,
+    ) {
         val owner = Binder()
         val uid = if (preferSplit) runCatching {
             context.packageManager.getApplicationInfo("com.autonavi.minimap", 0).uid
         }.getOrNull()?.takeIf { it >= 10000 } else null
         var split = false
         var timed = false
-        var inputs = if (uid != null) runCatching {
+        var inputs = if (appPackage != null) {
+            val appUid = runCatching { context.packageManager.getApplicationInfo(appPackage, 0).uid }.getOrNull()
+            appUid?.let {
+                val lanes = if (preferSplit) runCatching {
+                    SpikeShell.startTimedAppAudioCapture(owner, it, splitNavigation = true)
+                }.getOrNull()?.takeIf { descriptors ->
+                    if (descriptors.size != 2) descriptors.forEach { fd -> runCatching { fd.close() } }
+                    descriptors.size == 2
+                } else null
+                (lanes ?: runCatching {
+                    SpikeShell.startTimedAppAudioCapture(owner, it, splitNavigation = false)
+                }.getOrNull()).also { capture -> timed = capture != null }
+            }
+        } else if (uid != null) runCatching {
             val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
             timed = capture != null
             capture ?: SpikeShell.startSplitAudioCapture(owner, uid)
         }.onFailure { HyperCarRepo.log("CARUI-AUDIO: UID split unavailable: ${it.message}") }.getOrNull() else null
         if (inputs != null && inputs.size == 2) split = true
-        else {
+        else if (appPackage == null) {
             inputs?.forEach { runCatching { it.close() } }
             // No partial UID policy may coexist with the legacy all-playback sink.
             runCatching { SpikeShell.stopAudioCapture() }
@@ -112,12 +129,12 @@ object CarAudioCapture {
             HyperCarRepo.log("CARUI-AUDIO: capture unavailable: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell disconnected")}")
             return
         }
-        val current = Pump(inputs, owner, context, split, timed,externalSink)
+        val current = Pump(inputs, owner, context, split, timed, externalSink, appPackage)
         current.navigation = if (split) NavigationPcmGate(object : NavigationPcmGate.Sink {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
                     RustCoreBridge.nativeStartNavigationAudio(48000, 2)
-                    HyperCarRepo.log("CARUI-NAV-AUDIO: segment start source=map-uid")
+                    HyperCarRepo.log("CARUI-NAV-AUDIO: segment start source=${if (appPackage == null) "map-uid" else "app-navigation-usage"}")
                 }
             }
             override fun pcm(samples: ShortArray) = synchronized(this@CarAudioCapture) {
@@ -137,13 +154,14 @@ object CarAudioCapture {
                 .apply { isDaemon = true; start() }
         }
         startCallMonitorLocked(current)
-        HyperCarRepo.log(if (split) "CARUI-AUDIO: split active media=exclude-map-uid navigation=map-uid; PCM48k stereo, disjoint policy sinks"
+        HyperCarRepo.log(if (appPackage != null) "CARUI-AUDIO: capture package=$appPackage separateNavigation=$split"
+            else if (split) "CARUI-AUDIO: split active media=exclude-map-uid navigation=map-uid; PCM48k stereo, disjoint policy sinks"
             else "CARUI-AUDIO: legacy system mix active PCM48k stereo; navigation included once in MEDIA")
-        MusicBridge.onCarAudioReady()
+        if (appPackage == null) MusicBridge.onCarAudioReady()
     }
 
     private fun startCallMonitorLocked(current: Pump) {
-        if (current.externalSink != null) return
+        if (current.externalSink != null || current.appPackage != null) return
         val epoch = ++current.monitorEpoch
         current.callMonitor?.cancel()
         current.mediaFrames = 0
@@ -284,7 +302,7 @@ object CarAudioCapture {
                     retireLocked(current)
                     if (recovery.onReaderExit(wanted, current.split)) {
                         HyperCarRepo.log("CARUI-AUDIO: split lane lost; retire both sinks and fall back to one system mix")
-                        startLocked(current.context, preferSplit = false, externalSink = current.externalSink)
+                        startLocked(current.context, preferSplit = false, externalSink = current.externalSink, appPackage = current.appPackage)
                     }
                 }
             }

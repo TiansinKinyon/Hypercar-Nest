@@ -1,6 +1,16 @@
 package io.github.hypercar.spike
 
-internal data class PlaybackUidRule(val uid: Int, val exclude: Boolean)
+internal data class PlaybackUidRule(
+    val uid: Int, val exclude: Boolean, val usage: Int? = null, val excludeUsage: Boolean = false,
+)
+
+internal fun playbackAppRules(uid: Int, navigationUsage: Int, split: Boolean): List<PlaybackUidRule> {
+    require(uid >= 10000) { "application audio requires an application UID" }
+    return if (split) listOf(
+        PlaybackUidRule(uid, false, navigationUsage, excludeUsage = true),
+        PlaybackUidRule(uid, false, navigationUsage),
+    ) else listOf(PlaybackUidRule(uid, false))
+}
 internal fun playbackUidRules(navigationUid: Int): List<PlaybackUidRule> {
     require(navigationUid > 0) { "navigation UID must identify an installed application" }
     return listOf(PlaybackUidRule(navigationUid, true), PlaybackUidRule(navigationUid, false))

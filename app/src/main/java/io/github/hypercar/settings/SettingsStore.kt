@@ -616,7 +616,10 @@ object SettingsStore {
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
             append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
-            append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
+            append("\"miauto_voice\":").append(!carWithSource &&
+                carSource == io.github.hypercar.session.MiAutoSource.ID).append(",")
+            append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && !carWithSource &&
+                (carVoiceRecognition || carSource == io.github.hypercar.session.MiAutoSource.ID)).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")
             append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(

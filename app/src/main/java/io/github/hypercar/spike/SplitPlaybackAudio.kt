@@ -1,6 +1,7 @@
 package io.github.hypercar.spike
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -23,12 +24,17 @@ internal class SplitPlaybackAudio {
         private set
 
     @Synchronized
-    fun start(context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false): Array<ParcelFileDescriptor>? {
+    fun start(
+        context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false,
+        appOnly: Boolean = false, splitNavigation: Boolean = true,
+    ): Array<ParcelFileDescriptor>? {
         stop()
         val cleanup = PlaybackCaptureCleanup()
         val current = Session(cleanup, navigationUid, owner)
         return try {
-            val (mediaRule, navigationRule) = playbackUidRules(navigationUid)
+            val rules = if (appOnly) playbackAppRules(navigationUid,
+                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, splitNavigation) else playbackUidRules(navigationUid)
+            val mediaRule = rules.first()
             val policy = PolicyInputFactory(context)
             val mediaInput = policy.open(mediaRule)
             val media = PlaybackMediaRecorder(mediaInput, policy.audio, replacesPolicy = true) {
@@ -37,9 +43,11 @@ internal class SplitPlaybackAudio {
             }
             current.media = media
             cleanup.own { media.close() }
-            val nav = policy.open(navigationRule)
-            cleanup.own { nav.close() }
-            val records = listOf(mediaInput.record, nav.record)
+            val records = listOf(mediaInput.record) + rules.drop(1).map { rule ->
+                val nav = policy.open(rule)
+                cleanup.own { nav.close() }
+                nav.record
+            }
             records.forEach { record ->
                 record.startRecording()
                 check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "policy sink not recording" }
@@ -52,7 +60,7 @@ internal class SplitPlaybackAudio {
             owner.linkToDeath(death, 0)
             check(owner.isBinderAlive && current.live.get()) { "capture owner no longer alive" }
             session = current
-            status = "split capturing 48000Hz stereo PCM16; MEDIA excludes UID=$navigationUid NAV includes UID=$navigationUid; policy LOOP_BACK"
+            status = "capturing 48000Hz stereo PCM16; appOnly=$appOnly uid=$navigationUid lanes=${records.size}; policy LOOP_BACK"
             records.forEachIndexed { lane, record ->
                 Thread({ read(current, lane, record, pipes[lane][1], timedMedia && lane == 0) },
                     if (lane == 0) "hypercar-media-policy" else "hypercar-nav-policy")
@@ -80,6 +88,7 @@ internal class SplitPlaybackAudio {
         private val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
         private val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
         private val matchUid = ruleClass.getField("RULE_MATCH_UID").getInt(null)
+        private val matchUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
         private val loopBack = mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
         private val format = AudioFormat.Builder().setSampleRate(48000)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -95,6 +104,12 @@ internal class SplitPlaybackAudio {
                 val ruleMethod = if (rule.exclude) "excludeMixRule" else "addMixRule"
                 ruleBuilderClass.getMethod(ruleMethod, Int::class.javaPrimitiveType, Any::class.java)
                     .invoke(rb, matchUid, rule.uid)
+                rule.usage?.let { usage ->
+                    val attributes = AudioAttributes.Builder().setUsage(usage).build()
+                    val method = if (rule.excludeUsage) "excludeMixRule" else "addMixRule"
+                    ruleBuilderClass.getMethod(method, Int::class.javaPrimitiveType, Any::class.java)
+                        .invoke(rb, matchUsage, attributes)
+                }
                 val mb = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(rb))
                 mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, loopBack)
                 mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)

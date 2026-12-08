@@ -425,7 +425,9 @@ object CarUiCaster {
                 }
                 val online = videoOnline(pipeline, now)
                 val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
-                val watchFrames = !MapController.switchingVideoSource &&
+                // An external app can leave its display unchanged indefinitely. Frame counts
+                // alone cannot distinguish that from a stalled encoder.
+                val watchFrames = component == null && !MapController.switchingVideoSource &&
                     !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
                 val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
                     pipeline.sourceUnits, pipeline.writtenFrames)
@@ -520,7 +522,7 @@ object CarUiCaster {
         if (running) {
             // A new native engine needs the touch callback and source dimensions again.
             if (independentFrameSink == null) installTouchListener()
-            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
+            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink, component?.packageName)
             // 引擎重连会新建一个 encoder_size（初始值来自设置，可能是 2560x744）；
             // 画面尺寸必须重新上报，否则 Rust 触摸坐标按 2560x744 缩放，D1/D2 上点不动。
             if (independentFrameSink == null) {
@@ -630,7 +632,7 @@ object CarUiCaster {
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         running = true
-        if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
+        if (!keepAudio) CarAudioCapture.start(context, independentAudioSink, component?.packageName)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
@@ -716,7 +718,8 @@ object CarUiCaster {
 
     internal fun onConsoleKey(key: CarConsoleKey) {
         val receiver = CarReceiverUi.state.value
-        if (!running || (receiver.allowsFocusTransfer && receiver.phoneFocus == false)) return
+        if (!running || (receiver.allowsFocusTransfer && receiver.phoneFocus == false) ||
+            (appComponent != null && receiver.screenOwned == false)) return
         val target = if (MapController.mapActive) {
             if (key == CarConsoleKey.BACK) {
                 MapController.requestExit()

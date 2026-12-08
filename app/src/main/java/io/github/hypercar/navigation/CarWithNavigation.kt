@@ -96,6 +96,7 @@ internal object NavigationSources {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!HyperCarRepo.hudNavigationAllowed) return null
         val cue = when {
+            HyperCarRepo.miAutoSessionActive -> io.github.hypercar.session.MiAutoBridge.navigation()
             HyperCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot()
             HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
             else -> {
@@ -109,6 +110,7 @@ internal object NavigationSources {
 
     fun ownedRouteGeneration(): Long? {
         if (!HyperCarRepo.hudNavigationAllowed) return null
+        if (HyperCarRepo.miAutoSessionActive) return io.github.hypercar.session.MiAutoBridge.navigation()?.routeGeneration
         if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()

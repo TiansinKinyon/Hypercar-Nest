@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackCaptureLifecycleTest {
+    @Test fun appAudioUsesDisjointUsagesWithinOneUid() {
+        assertEquals(
+            listOf(PlaybackUidRule(10314, false, 12, true), PlaybackUidRule(10314, false, 12)),
+            playbackAppRules(10314, 12, split = true),
+        )
+        assertEquals(listOf(PlaybackUidRule(10314, false)), playbackAppRules(10314, 12, split = false))
+        assertThrows(IllegalArgumentException::class.java) { playbackAppRules(1000, 12, split = true) }
+    }
+
     @Test fun navigation_and_media_rules_partition_the_target_uid_without_overlap() {
         val rules = playbackUidRules(10314)
         assertEquals(2, rules.size)

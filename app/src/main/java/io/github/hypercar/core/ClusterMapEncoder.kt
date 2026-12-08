@@ -61,9 +61,17 @@ class ClusterMapEncoder private constructor(
         override fun releaseWrite(stamp: Long) = CarWithInstrumentMap.releaseWrite(stamp)
     }
 
+    private class MiAutoMap(override val generation: Long) : MapInput {
+        override fun isCurrent() = io.github.hypercar.session.MiAutoBridge.frameGeneration() == generation
+        override fun snapshot(w: Int, h: Int) = io.github.hypercar.session.MiAutoBridge.snapshot(generation)
+        override fun acquireWrite() = io.github.hypercar.session.MiAutoBridge.acquireFrame(generation)
+        override fun releaseWrite(stamp: Long) = io.github.hypercar.session.MiAutoBridge.releaseFrame(stamp)
+    }
+
     companion object {
         private val navigationRoute = ClusterNavigationRoute()
         private val carWithRoute = CarWithClusterRoute()
+        private val miAutoRoute = CarWithClusterRoute()
         private val videoState = ClusterMapVideoState()
         // Keep these bits in sync with map_url_options in cluster_screen.rs.
         private const val COMPASS_USER = 0b0001
@@ -72,18 +80,23 @@ class ClusterMapEncoder private constructor(
 
         private fun observeMap(bound: Boolean) = synchronized(navigationRoute) {
             val now = SystemClock.elapsedRealtime()
-            val route = if (HyperCarRepo.carWithInstrumentMapAllowed)
-                carWithRoute.update(CarWithNavigation.snapshot())
-            else navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+            val route = when {
+                HyperCarRepo.miAutoSessionActive -> miAutoRoute.update(io.github.hypercar.session.MiAutoBridge.navigation())
+                HyperCarRepo.carWithInstrumentMapAllowed -> carWithRoute.update(CarWithNavigation.snapshot())
+                else -> navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+            }
             videoState.observe(route, HyperCarRepo.instrumentMapAllowed, bound, CarReceiverUi.state.value.limits.blockMapApp)
         }
 
-        private fun currentMap(): MapInput? = if (HyperCarRepo.carWithInstrumentMapAllowed)
-            CarWithInstrumentMap.current()?.let(::CarWithMap)
-        else MapPreview.currentInstrumentMap()?.let(::SelfMap)
+        private fun currentMap(): MapInput? = when {
+            HyperCarRepo.miAutoSessionActive -> io.github.hypercar.session.MiAutoBridge.frameGeneration()?.let(::MiAutoMap)
+            HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.let(::CarWithMap)
+            else -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
+        }
 
         internal fun foregroundEntry(): Long {
             if (CarReceiverUi.state.value.limits.blockMapApp) return 0
+            if (HyperCarRepo.miAutoSessionActive) return io.github.hypercar.session.MiAutoBridge.frameGeneration() ?: 0L
             if (HyperCarRepo.carWithInstrumentMapAllowed) return CarWithInstrumentMap.foregroundEntry * 2
             if (!HyperCarRepo.mapNavigationAllowed) return 0
             val page = MapController.touchPageStamp()
@@ -204,10 +217,13 @@ class ClusterMapEncoder private constructor(
     private fun drawMap(canvas: android.graphics.Canvas, frame: Frame, options: Int) {
         canvas.clipRect(safe)
         val map = frame.map
-        val left = safe.centerX() - map.width / 2f
-        val top = safe.centerY() - map.height / 2f
+        val scale = if (card is MiAutoMap) minOf(safe.width() / map.width, safe.height() / map.height) else 1f
+        val width = map.width * scale
+        val height = map.height * scale
+        val left = safe.centerX() - width / 2f
+        val top = safe.centerY() - height / 2f
         paint.color = Color.WHITE
-        canvas.drawBitmap(map, null, RectF(left, top, left + map.width, top + map.height), paint)
+        canvas.drawBitmap(map, null, RectF(left, top, left + width, top + height), paint)
         if (mapNight) canvas.drawARGB(64, 0, 0, 0)
         val cue = frame.cue ?: return
         paint.color = panelColor

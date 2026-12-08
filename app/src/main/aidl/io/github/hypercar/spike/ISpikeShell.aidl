@@ -105,4 +105,5 @@ interface ISpikeShell {
 
     String renewBluetoothDiscoverable(String token);
     boolean isWifiSelectionAwaitingChoice(String token);
+    ParcelFileDescriptor[] startTimedAppAudioCapture(IBinder owner, int uid, boolean splitNavigation);
 }

@@ -20,21 +20,27 @@ internal object Iap2NowPlayingSource {
         Thread(task, "iap2-artwork").apply { isDaemon = true }
     } }
 
+    private fun miAuto(): Iap2NowPlaying? = if (io.github.hypercar.session.HyperCarRepo.miAutoSessionActive)
+        io.github.hypercar.session.MiAutoBridge.nowPlaying() ?: Iap2NowPlaying() else null
+
     internal fun liveTrack(): Iap2NowPlayingTrack {
+        miAuto()?.let { return it.track() }
         val state = MusicBridge.state.value
         return if (state.available) Iap2NowPlayingTrack(state.packageName, state.mediaDetails.itemId,
             state.title, state.artist, state.album, state.mediaDetails.sessionRevision, state.mediaDetails.trackRevision) else Iap2NowPlayingTrack("", null, "", "", "")
     }
 
-    internal fun liveStatus(): Int = MusicBridge.state.value.let { if (it.available) it.playbackStatus else 0 }
+    internal fun liveStatus(): Int = miAuto()?.status ?: MusicBridge.state.value.let { if (it.available) it.playbackStatus else 0 }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
+        miAuto()?.let { return it.copy(artwork = null) }
         val state = MusicBridge.state.value
         return fromState(state, null, state.artworkPending)
     }
 
     fun snapshot(): Iap2NowPlaying = synchronized(lock) {
+        miAuto()?.let { return@synchronized it }
         val state = MusicBridge.state.value
         val image = state.albumArt?.takeIf { state.available && !it.isRecycled }
         val nextTrack = if (state.available) Track(state.packageName, state.mediaDetails.itemId,
