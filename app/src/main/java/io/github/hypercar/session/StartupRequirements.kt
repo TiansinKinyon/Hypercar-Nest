@@ -72,5 +72,6 @@ object StartupRequirements {
         carWithInstalled = canLaunchCarWith(context, CarWithSourceProvider.Xiaomi),
         overlayAllowed = AppPermissions.hasOverlay(context),
         carPlusInstalled = canLaunchCarWith(context, CarWithSourceProvider.Oppo),
+        miAutoInstalled = MiAutoSource.launcher(context) != null,
     )
 }

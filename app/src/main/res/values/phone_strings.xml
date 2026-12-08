@@ -434,4 +434,8 @@
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s | %2$s"</string>
     <string name="phone_feedback_target">"Target head unit: %1$s (profile %2$s)"</string>
+    <string name="phone_miauto_source_details">Install MiAuto on this device and authorize HyperCar in Shizuku. MiAuto opens full-screen on the CarPlay display.</string>
+    <string name="phone_miauto_selected">MiAuto selected</string>
+    <string name="phone_select_miauto">Select MiAuto</string>
+    <string name="phone_install_miauto">Install MiAuto on the device running HyperCar</string>
 </resources>

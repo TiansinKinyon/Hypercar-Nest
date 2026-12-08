@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports three projection sources: the **HyperCar interface**, **Xiaomi CarWith**, and **system CarLife+**. All three sources can also project navigation to a Yadea cluster, with touch controls in the phone preview.
+HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports the **HyperCar interface**, **Xiaomi CarWith**, **system CarLife+**, and **MiAuto**. Yadea supports navigation projection from the HyperCar interface, CarWith, and system CarLife+, with touch controls in the phone preview.
 
 [Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
 
@@ -16,7 +16,7 @@ HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea in
 
 ## Features
 
-- **Three projection sources.** The HyperCar interface provides maps, a music card, and a Dock. CarWith projects Xiaomi's interface. System CarLife+ uses the phone's built-in wireless CarLife+ connection. [System CarLife+ setup and validation](docs/SYSTEM-CARLIFE-SOURCE.md)
+- **Four projection sources.** The HyperCar interface provides maps, a music card, and a Dock. CarWith projects Xiaomi's interface. System CarLife+ uses the phone's built-in wireless CarLife+ connection. MiAuto displays the installed MiAuto app full-screen on the CarPlay display. [System CarLife+ setup and validation](docs/SYSTEM-CARLIFE-SOURCE.md)
 - **Yadea instrument cluster projection.** Discover a cluster through Wi-Fi Direct or connect by IP. [Yadea setup](#yadea-instrument-cluster-projection)
 - **Maps and navigation.** The HyperCar interface supports installed copies of Amap, Baidu Maps, and Google Maps. Select a default under **Settings → Navigation → Default map** on the head unit. Drag the map card directly or open the map full-screen from the Dock. Both views use the same map task, which stays running across brief disconnects. Structured Amap data can supply turn prompts on the map card.
 - **Music controls.** Play, pause, skip tracks, and add favorites if the player allows it. Choose a default music app, start playback on connection, or open the player. After the head unit subscribes to iAP2 media updates and requests progress, progress updates once per second during playback. Seeking while paused and changing tracks trigger immediate updates. Progress-only updates reuse the current artwork.
@@ -56,6 +56,7 @@ Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT E
 | **HyperCar interface** | Install and start Shizuku, then authorize HyperCar. Install the map and music apps you want to use. | On the head unit, choose the default map and music apps, autoplay, day/night theme, and wallpaper. Music artwork and controls require notification access. |
 | **Xiaomi CarWith** | A compatible Xiaomi phone with system CarWith (`com.miui.carlink`) enabled and the CarLife+ plug-in installed. | The CarWith interface adapts to the head unit display. Basic projection works without Shizuku. Android may prompt on first Wi-Fi join or when entering Bluetooth discoverable mode. |
 | **System CarLife+** | A phone with built-in wireless CarLife+ that can connect. | Open the phone's car connectivity settings, start a wireless CarLife+ connection, and leave it waiting. Basic projection works without Shizuku and uses the phone microphone by default. |
+| **MiAuto** | MiAuto installed on the Android device running HyperCar, with Shizuku running and HyperCar authorized. | Select MiAuto under **Settings → Display & sound → Projection source** and connect CarPlay to open MiAuto full-screen. |
 
 On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity options → CarWith → CarLife connection**. Some automatic Wi-Fi joins and Bluetooth reconnection features need Shizuku or system permissions. Menus for system CarLife+ vary by phone. [System CarLife+ setup](docs/SYSTEM-CARLIFE-SOURCE.md#使用)
 

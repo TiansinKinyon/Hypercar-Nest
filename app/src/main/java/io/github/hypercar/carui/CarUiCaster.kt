@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -12,6 +13,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
+import android.view.MotionEvent
 import androidx.core.content.ContextCompat
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
@@ -38,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -48,6 +51,8 @@ import java.util.concurrent.atomic.AtomicReference
 object CarUiCaster {
 
     private const val TAG = "HyperCar-CarUI"
+    private const val DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+    private val appTouchExecutor = Executors.newSingleThreadExecutor()
     private var width = 1920
     private var height = 720
     @Volatile var plan = io.github.hypercar.settings.VideoEncodingPlan.fit(2560, 744)
@@ -62,6 +67,7 @@ object CarUiCaster {
     private var encoderTargetFps = 0
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
+    @Volatile private var appComponent: ComponentName? = null
     @Volatile private var privateHome: CarHomePresentation? = null
     private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
@@ -91,10 +97,11 @@ object CarUiCaster {
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
-    suspend fun start(context: Context, current: () -> Boolean = { true }): String {
+    suspend fun start(context: Context, component: ComponentName? = null,
+                      current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
-            startLocked(context.applicationContext, ticket) { lifecycle.isCurrent(ticket) && current() }
+            startLocked(context.applicationContext, ticket, component = component) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
 
@@ -139,7 +146,7 @@ object CarUiCaster {
     internal fun yadeaCanvasSize(): Pair<Int, Int> = width to height
 
     /** Observe and recover the source owned by this engine. The native screen gate still controls video. */
-    suspend fun monitor(context: Context, attempt: Long, engine: Long, current: () -> Boolean,
+    suspend fun monitor(context: Context, attempt: Long, engine: Long, component: ComponentName?, current: () -> Boolean,
                         onVideoStatus: (VideoEncodingSelection?, Boolean) -> Unit) = coroutineScope {
         val app = context.applicationContext
         val ticket = lifecycle.ticket()
@@ -456,13 +463,13 @@ object CarUiCaster {
                                     frameRestartStarted = true
                                     log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
                                     stopForRecovery(keepAudio = true)
-                                    startLocked(app, ticket, keepAudio = true, current = ::active)
+                                    startLocked(app, ticket, keepAudio = true, component = component, current = ::active)
                                 }
                             } else {
                                 log("recovery rebuilding source oldDisplayId=$id")
                                 lifecycle.restart(ticket, ::active, { stopForRecovery() }) {
                                     if (privateHomeUnavailable) privateFallbackTicket = ticket
-                                    startLocked(app, ticket, preserveAudioRecovery = true, current = ::active)
+                                    startLocked(app, ticket, preserveAudioRecovery = true, component = component, current = ::active)
                                 }
                             }
                             val rebuilt = result != null && running
@@ -497,6 +504,7 @@ object CarUiCaster {
         ticket: Long,
         keepAudio: Boolean = false,
         preserveAudioRecovery: Boolean = keepAudio,
+        component: ComponentName? = null,
         current: () -> Boolean,
     ): String {
         val desiredCodec = SettingsStore.preferredVideoCodec
@@ -504,7 +512,7 @@ object CarUiCaster {
         val requested = SettingsStore.encodingPlan
         val limited = SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
-                caster?.receiverRateLimited != limited)) {
+                caster?.receiverRateLimited != limited || appComponent != component)) {
             HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target_fps=${requested.fps}")
             // The encoder changes, but playback capture and its mix fallback still belong to this session.
             stopLocked(keepAudio = true)
@@ -572,20 +580,42 @@ object CarUiCaster {
         MapPreview.init(context)
         MapPreview.prepareProjection(ticket)
         // Probe the shell display capabilities before any display can feed this encoder.
-        val created = SpikeShell.createDisplay(null, width, height, DPI, 0, "hypercar-d1")
+        appComponent = component
+        if (component != null) c.setPushing(false)
+        val flags = if (component == null) 0 else DESTROY_CONTENT_ON_REMOVAL
+        val created = SpikeShell.createDisplay(
+            if (component == null) null else surface, width, height, DPI, flags, "hypercar-d1",
+        )
         shellHomeDisplayId = homeId(created)
         displayService = boundService
-        val launch = startHomeDisplay(context, c, surface, created, ticket, current)
+        val launch = if (component == null) {
+            startHomeDisplay(context, c, surface, created, ticket, current)
+        } else if (shellHomeDisplayId > 0 && current()) {
+            displayId = shellHomeDisplayId
+            val result = SpikeDisplay.amStartLauncherOnDisplay(displayId, component.flattenToShortString(), fullscreen = true)
+            HyperCarRepo.log("CARUI: app launch $result")
+            val visible = result.ok && MediaTaskWindow.confirmLaunch(
+                displayId, component.packageName, stillOpen = current,
+            ) {}
+            result.detail.takeIf { visible }?.also {
+                c.setPushing(true)
+                c.requestSyncFrame()
+            }
+        } else null
         if (launch == null) {
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
-            return "shell 建屏失败: $created（bind=$bind）"
+            return if (component != null && homeId(created) > 0) {
+                "MiAuto 未能在 CarPlay 虚拟屏上打开，请查看诊断日志"
+            } else {
+                "shell 建屏失败: $created（bind=$bind）"
+            }
         }
         if (!current()) {
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "首页启动已取消"
         }
         if (independentFrameSink == null) installTouchListener()
-        MapController.init(context, c)
+        if (component == null) MapController.init(context, c)
 
         // 会话期 CPU 常醒 + 虚拟屏独立显示组：锁屏/息屏后车机 UI 仍保持 60fps，
         // 这是防冻结的关键，不能再删。
@@ -779,6 +809,46 @@ object CarUiCaster {
     ): CarTouchGesture.Target? {
         if (!screenAllowed()) return null
         fun samePage() = MapController.touchPageStamp() == page
+        if (appComponent != null) {
+            val id = displayId.takeIf { running && it > 0 } ?: return null
+            val ticket = lifecycle.ticket()
+            val service = displayService
+            var downTime = 0L
+            var injectedCancel: CarTouchFrame? = null
+            fun displayCurrent() = lifecycle.isCurrent(ticket) && running && displayId == id &&
+                service != null && service === SpikeShell.userServiceBinder
+            fun inputCurrent(): Boolean {
+                val receiver = CarReceiverUi.state.value
+                return displayCurrent() && samePage() && screenAllowed() && grantCurrent() &&
+                    (!receiver.allowsFocusTransfer || receiver.phoneFocus != false)
+            }
+            fun cancelInjectedTouch() {
+                if (displayCurrent()) {
+                    injectedCancel?.let { injectAppTouch(id, it, downTime, SystemClock.uptimeMillis()) }
+                }
+                injectedCancel = null
+                downTime = 0L
+            }
+            return CarTouchGesture.Target(
+                isCurrent = ::inputCurrent,
+                send = { frame ->
+                    appTouchExecutor.execute {
+                        if (!inputCurrent()) {
+                            cancelInjectedTouch()
+                            return@execute
+                        }
+                        val now = SystemClock.uptimeMillis()
+                        if (frame.masked == MotionEvent.ACTION_DOWN) downTime = now
+                        if (downTime != 0L) {
+                            injectAppTouch(id, frame, downTime, now)
+                            injectedCancel = frame.cancelAfter()
+                            if (injectedCancel == null) downTime = 0L
+                        }
+                    }
+                },
+                cancel = { appTouchExecutor.execute(::cancelInjectedTouch) },
+            )
+        }
         if (page.map) {
             if (!MapController.fullscreenInputActive) return null
             val mapDisplay = MapController.fullscreenDisplayId.takeIf { it > 0 } ?: return null
@@ -801,6 +871,15 @@ object CarUiCaster {
             },
             send = home::dispatchCarTouch,
         )
+    }
+
+    private fun injectAppTouch(id: Int, frame: CarTouchFrame, downTime: Long, eventTime: Long) {
+        val event = frame.obtain(downTime, eventTime)
+        try {
+            SpikeShell.touchEvent(id, event)
+        } finally {
+            event.recycle()
+        }
     }
 
     /** Retire the page stamp immediately, then cancel a retired gesture on the UI thread. */
@@ -854,6 +933,7 @@ object CarUiCaster {
             }
         displayId = -1
         displayService = null
+        appComponent = null
         release("encoder") { caster?.stop() }
         caster = null
         running = false

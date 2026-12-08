@@ -21,8 +21,12 @@ object SpikeDisplay {
         "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
             "-n ${shellQuote(component)} --display $displayId"
 
-    internal suspend fun amStartLauncherOnDisplay(displayId: Int, component: String): LaunchResult =
-        amStart(launcherCommand(displayId, component))
+    internal suspend fun amStartLauncherOnDisplay(
+        displayId: Int, component: String, fullscreen: Boolean = false,
+    ): LaunchResult {
+        val options = if (fullscreen) " --windowingMode 1" else ""
+        return amStart(launcherCommand(displayId, component) + options)
+    }
 
     private suspend fun amStart(command: String): LaunchResult {
         if (!ShizukuTools.isReady) return LaunchResult(false, "Shizuku 未就绪——跳过 shell 启动")

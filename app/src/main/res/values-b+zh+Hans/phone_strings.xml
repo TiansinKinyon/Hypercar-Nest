@@ -434,4 +434,8 @@
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s｜%2$s"</string>
     <string name="phone_feedback_target">"目标车机：%1$s（档案 %2$s）"</string>
+    <string name="phone_miauto_source_details">在本机安装 MiAuto，并通过 Shizuku 授权 HyperCar。连接 CarPlay 后，MiAuto 将在车机上全屏显示。</string>
+    <string name="phone_miauto_selected">已选择 MiAuto</string>
+    <string name="phone_select_miauto">选择 MiAuto</string>
+    <string name="phone_install_miauto">请先在运行 HyperCar 的设备上安装 MiAuto</string>
 </resources>

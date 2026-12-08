@@ -11,6 +11,7 @@ data class StartupReadiness(
     val carWithInstalled: Boolean = false,
     val overlayAllowed: Boolean = false,
     val carPlusInstalled: Boolean = false,
+    val miAutoInstalled: Boolean = false,
 ) {
     val carWithSourceProvider: CarWithSourceProvider?
         get() = CarWithSourceProvider.detect(carWithInstalled, carPlusInstalled)
@@ -22,6 +23,10 @@ data class StartupReadiness(
         if (!locationEnabled) add("开启系统定位服务")
         when (source) {
             "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 HyperCar")
+            MiAutoSource.ID -> {
+                if (!shizukuReady) add("安装、启动 Shizuku 并授权 HyperCar")
+                if (!miAutoInstalled) add("请先在运行 HyperCar 的设备上安装 MiAuto")
+            }
             "carwith" -> if (carWithSourceProvider == null) add("安装并启用系统 CarWith 或 Car+")
             // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
             "system_carlife" -> Unit

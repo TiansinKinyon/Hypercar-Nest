@@ -18,6 +18,16 @@ class StartupReadinessTest {
         assertFalse(ready.copy(shizukuReady = false, carWithInstalled = true).automaticReady)
     }
 
+    @Test fun miAutoRequiresItsLauncherAndShizukuForBothConnectionModes() {
+        val miAuto = ready.copy(source = MiAutoSource.ID, miAutoInstalled = true)
+        assertTrue(miAuto.manualReady)
+        assertTrue(miAuto.automaticReady)
+        assertFalse(miAuto.copy(miAutoInstalled = false).manualReady)
+        assertFalse(miAuto.copy(miAutoInstalled = false).automaticStandbyIssues.isEmpty())
+        assertFalse(miAuto.copy(shizukuReady = false).manualReady)
+        assertFalse(miAuto.copy(shizukuReady = false).automaticStandbyIssues.isEmpty())
+    }
+
     @Test fun carWithRequiresItsOwnPackageButNotShizuku() {
         val carWith = ready.copy(source = "carwith", shizukuReady = false, carWithInstalled = true)
         assertTrue(carWith.manualReady)

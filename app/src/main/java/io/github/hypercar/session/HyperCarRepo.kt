@@ -5837,25 +5837,33 @@ object HyperCarRepo {
                         sessionUiJob = scope.launch {
                             fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
                                 engineCallbacks.current() == callbackOwner
+                            val source = sessionCarSource
                             fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
                                 val peer = assessmentPeer ?: return
                                 _snapshots.update {
                                     if (it.connectionAttemptId == diagnosticId && current()) {
-                                        it.copy(videoSourceStatus = VideoSourceStatus("car_ui", peer, encoding, unavailable))
+                                        it.copy(videoSourceStatus = VideoSourceStatus(source, peer, encoding, unavailable))
                                     } else it
                                 }
                             }
                             if (!current()) return@launch
-                            val result = runCatching { CarUiCaster.start(ctx, ::current) }
+                            val component = if (source == MiAutoSource.ID) {
+                                MiAutoSource.launcher(ctx) ?: run {
+                                    log("CARUI: 找不到 MiAuto 启动入口")
+                                    publishVideoStatus(null, true)
+                                    return@launch
+                                }
+                            } else null
+                            val result = runCatching { CarUiCaster.start(ctx, component, ::current) }
                             val error = result.exceptionOrNull()
                             if (error is kotlinx.coroutines.CancellationException) throw error
                             publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
-                                error is CarUiCaster.EncoderFallbackExhausted)
+                                error is CarUiCaster.EncoderFallbackExhausted || (component != null && !CarUiCaster.running))
                             log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
                             if (CarUiCaster.running) {
                                 connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.UI_STARTED)
-                                io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
-                                CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, ::current, ::publishVideoStatus)
+                                if (component == null) io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
+                                CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, component, ::current, ::publishVideoStatus)
                             }
                         }
                     }

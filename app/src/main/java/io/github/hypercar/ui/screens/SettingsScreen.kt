@@ -86,6 +86,7 @@ import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.CarLifeShortcutHost
 import io.github.hypercar.session.CarWithSourceProvider
+import io.github.hypercar.session.MiAutoSource
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.JoviCarLifeShortcut
 import io.github.hypercar.session.StartupRequirements
@@ -1562,6 +1563,7 @@ fun CarSourceSection(
                         add("car_ui" to stringResource(R.string.phone_hypercar_interface))
                         if (carWithLabel != null) add("carwith" to carWithLabel)
                         add("system_carlife" to "CarLife+")
+                        add(MiAutoSource.ID to "MiAuto")
                     },
                     selected = current,
                     onSelect = ::selectSource,
@@ -1574,6 +1576,7 @@ fun CarSourceSection(
                 Spacer(Modifier.height(8.dp))
                 Text(when {
                     connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
+                    current == MiAutoSource.ID -> stringResource(R.string.phone_miauto_source_details)
                     current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
                     current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
                     current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
@@ -1668,6 +1671,17 @@ fun CarSourceSection(
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
             SystemCarLifeSettingsShortcut(!connected)
             if (current == "system_carlife") SystemCarLifeCallAudioSwitch(!connected)
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            Spacer(Modifier.height(16.dp))
+            Text("MiAuto", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.phone_miauto_source_details),
+                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            CapsuleButton(
+                stringResource(if (current == MiAutoSource.ID) R.string.phone_miauto_selected else R.string.phone_select_miauto),
+                onClick = { selectSource(MiAutoSource.ID) }, enabled = !connected,
+                modifier = Modifier.fillMaxWidth(), filled = current == MiAutoSource.ID,
+            )
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(R.string.phone_authorization_refresh_hint), color = TextSecondary,
