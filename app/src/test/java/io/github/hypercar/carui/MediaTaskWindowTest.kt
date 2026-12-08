@@ -10,6 +10,21 @@ class MediaTaskWindowTest {
     private fun stacks(display: Int) =
         "RootTask id=42 displayId=$display\n  taskId=31: player/.UI bounds=[0,0][1,1] visible=true"
 
+    @Test fun projectionVisibilityChecksDisplayAndDistinguishesHyperCarActivities() {
+        val stacks = """
+            RootTask id=42 displayId=0
+               taskId=31: hypercar/.Chooser bounds=[0,0][1,1] visible=true
+               taskId=32: player/.UI bounds=[0,0][1,1] visible=true
+            RootTask id=43 displayId=8
+               taskId=33: hypercar/.Recovery bounds=[0,0][1,1] visible=true
+        """.trimIndent()
+        val tasks = MediaTaskWindow.tasks(stacks)
+        assertFalse(MediaTaskWindow.projectionTaskVisible(tasks, 8, "player"))
+        assertFalse(MediaTaskWindow.projectionTaskVisible(tasks, 8, "hypercar", "hypercar/hypercar.Chooser"))
+        assertTrue(MediaTaskWindow.projectionTaskVisible(tasks, 8, "hypercar", "hypercar/hypercar.Recovery"))
+        assertTrue(MediaTaskWindow.projectionTaskVisible(tasks, 0, "hypercar", "hypercar/.Chooser"))
+    }
+
     @Test fun requiredStackInspectionRejectsFailedOrUnrecognizedResponses() = runBlocking {
         for (reply in listOf(ExecResult(1, "", "failed"), ExecResult(0, "", ""),
             ExecResult(0, "unsupported", ""), ExecResult(0, "RootTask id=42 displayId=8\n taskId=31: incomplete", ""))) {

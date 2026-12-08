@@ -86,6 +86,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -580,11 +581,57 @@ object HyperCarRepo {
     private var reconnectJob: Job? = null
     private var sessionUiJob: Job? = null
     @Volatile private var sessionCarSource = "car_ui"
+    private data class ProjectionPage(val receiver: String? = null, val rebuild: Int = 0)
+    private val projectionPage = MutableStateFlow(ProjectionPage())
+    private var projectionRestore: Job? = null
     @Volatile private var sessionCallAudioEnabled = false
     private var sessionSelfCallAudio = false
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
     internal val miAutoSessionActive: Boolean get() =
-        sessionCarSource == MiAutoSource.ID && hasCurrentSession && SettingsStore.carSource == MiAutoSource.ID
+        hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
+            activeProjectionSource(projectionPage.value) == MiAutoSource.ID
+
+    internal val phoneProjectionChooserActive: Boolean get() =
+        sessionLive.get() && sessionCarSource == PhoneProjectionSource.ID && projectionPage.value.receiver == null
+
+    private fun activeProjectionSource(page: ProjectionPage): String =
+        if (sessionCarSource == PhoneProjectionSource.ID) page.receiver ?: PhoneProjectionSource.ID else sessionCarSource
+
+    private fun projectionComponent(context: Context, source: String): android.content.ComponentName? = when (source) {
+        MiAutoSource.ID -> MiAutoSource.launcher(context)
+        OpenHcSource.ID -> OpenHcSource.launcher(context)
+        PhoneProjectionSource.ID -> android.content.ComponentName(context, io.github.hypercar.carui.PhoneProjectionActivity::class.java)
+        else -> null
+    }
+
+    internal fun selectPhoneProjectionReceiver(source: String) {
+        val page = projectionPage.value
+        val ctx = appContext() ?: return
+        if (!phoneProjectionChooserActive || page.receiver != null ||
+            (source != MiAutoSource.ID && source != OpenHcSource.ID) || projectionComponent(ctx, source) == null) return
+        projectionPage.compareAndSet(page, ProjectionPage(source))
+    }
+
+    internal fun showPhoneProjectionChooser(attempt: Long) {
+        if (sessionLive.get() && attempt == connectionAttemptId && sessionCarSource == PhoneProjectionSource.ID) {
+            projectionPage.update { it.copy(receiver = null, rebuild = it.rebuild + 1) }
+        }
+    }
+
+    internal fun restoreProjectionToCar(attempt: Long) {
+        val page = projectionPage.value
+        val engine = engineCallbacks.current()
+        fun current() = sessionLive.get() && streaming && attempt == connectionAttemptId &&
+            engineCallbacks.isCurrent(engine) && projectionPage.value === page
+        if (!current() || projectionRestore?.isActive == true) return
+        val context = appContext() ?: return
+        val component = projectionComponent(context, activeProjectionSource(page)) ?: return
+        projectionRestore = scope.launch {
+            if (!CarUiCaster.restoreApp(component, ::current) && current()) {
+                projectionPage.compareAndSet(page, page.copy(rebuild = page.rebuild + 1))
+            }
+        }
+    }
     private val sessionSystemCarLife: Boolean get() = sessionCarSource == "system_carlife"
     @Volatile private var sessionIdentity: PairingIdentityFiles.Location? = null
     @Volatile private var sessionPhoneIdentity: Triple<Long, String, io.github.hypercar.net.PhoneIdentitySnapshot.Identity>? = null
@@ -1250,6 +1297,7 @@ object HyperCarRepo {
         sessionHadLink = false
         roundSessionBaseline = iap2?.sessionStartCount ?: 0
         sessionCarSource = SettingsStore.carSource
+        projectionPage.value = ProjectionPage()
         val carWithProvider = if (sessionCarSource == "carwith") StartupRequirements.carWithSourceProvider(context) else null
         clearVideoAssessment()
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio)
@@ -3947,8 +3995,11 @@ object HyperCarRepo {
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
         sessionUiJob = null
-        if (sessionCarSource == MiAutoSource.ID) {
-            CarUiCaster.stopMiAutoSession()
+        projectionRestore?.cancel()
+        projectionRestore = null
+        if (sessionCarSource == MiAutoSource.ID || sessionCarSource == OpenHcSource.ID ||
+            sessionCarSource == PhoneProjectionSource.ID) {
+            CarUiCaster.stopProjectionReceiverSession()
         } else {
             CarUiCaster.stopAsync(io.github.hypercar.navigation.AmapLinkNavigation::routeInProgress)
         }
@@ -5845,54 +5896,70 @@ object HyperCarRepo {
                     if (ctx != null && !sessionCarLifeMode) {
                         sessionUiJob?.cancel()
                         sessionUiJob = scope.launch {
-                            fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
-                                engineCallbacks.current() == callbackOwner
-                            val source = sessionCarSource
-                            fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
-                                val peer = assessmentPeer ?: return
-                                _snapshots.update {
-                                    if (it.connectionAttemptId == diagnosticId && current()) {
-                                        it.copy(videoSourceStatus = VideoSourceStatus(source, peer, encoding, unavailable))
-                                    } else it
-                                }
-                            }
-                            if (!current()) return@launch
-                            val component = when (source) {
-                                MiAutoSource.ID -> MiAutoSource.launcher(ctx)
-                                OpenHcSource.ID -> OpenHcSource.launcher(ctx)
-                                else -> null
-                            }
-                            if (component == null && source in setOf(MiAutoSource.ID, OpenHcSource.ID)) {
-                                log("CARUI: 找不到画面来源 $source 的启动入口")
-                                publishVideoStatus(null, true)
-                                return@launch
-                            }
-                            var bridge = component?.takeIf { source == MiAutoSource.ID }
-                                ?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current) }
-                            try {
-                                val result = runCatching {
-                                    CarUiCaster.start(ctx, component, stopAppOnDisconnect = source == MiAutoSource.ID, current = ::current)
-                                }
-                                val error = result.exceptionOrNull()
-                                if (error is kotlinx.coroutines.CancellationException) throw error
-                                publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
-                                    error is CarUiCaster.EncoderFallbackExhausted || (component != null && !CarUiCaster.running))
-                                log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
-                                if (CarUiCaster.running) {
-                                    if (source == MiAutoSource.ID && component != null && current()) {
-                                        // HyperOS can reject binding a stopped app until its launcher is visible.
-                                        if (bridge?.connected != true) {
-                                            bridge = MiAutoBridge.open(ctx, component.packageName, callbackOwner, ::current)
-                                        }
-                                        io.github.hypercar.carui.CarReceiverUi.state.value.effectiveUiNight?.let(MiAutoBridge::night)
-                                        log("MIAUTO: cross-app bridge ready=${bridge.connected}")
+                            projectionPage.collectLatest page@{ page ->
+                                fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
+                                    engineCallbacks.current() == callbackOwner && projectionPage.value === page
+                                val source = activeProjectionSource(page)
+                                fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
+                                    val peer = assessmentPeer ?: return
+                                    _snapshots.update {
+                                        if (it.connectionAttemptId == diagnosticId && current()) {
+                                            it.copy(videoSourceStatus = VideoSourceStatus(sessionCarSource, peer, encoding, unavailable))
+                                        } else it
                                     }
-                                    connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.UI_STARTED)
-                                    if (component == null) io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
-                                    CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, component, ::current, ::publishVideoStatus)
                                 }
-                            } finally {
-                                bridge?.close()
+                                if (!current()) return@page
+                                val component = projectionComponent(ctx, source)
+                                if (component == null && (source == MiAutoSource.ID || source == OpenHcSource.ID)) {
+                                    log("CARUI: 找不到画面来源 $source 的启动入口")
+                                    publishVideoStatus(null, true)
+                                    return@page
+                                }
+                                if (component != null) {
+                                    val receiver = component.packageName.takeUnless { source == PhoneProjectionSource.ID }
+                                    val competingPackages = when (source) {
+                                        MiAutoSource.ID -> listOfNotNull(OpenHcSource.launcher(ctx)?.packageName)
+                                        OpenHcSource.ID -> MiAutoSource.installedPackages(ctx)
+                                        else -> emptyList()
+                                    }
+                                    val ready = CarUiCaster.prepareProjectionReceiver(receiver, competingPackages, ::current)
+                                    if (!current()) return@page
+                                    if (!ready && receiver != null) {
+                                        log("CARUI: 另一接收端未停止，跳过启动 $source")
+                                        publishVideoStatus(null, true)
+                                        if (sessionCarSource == PhoneProjectionSource.ID) {
+                                            projectionPage.compareAndSet(page, page.copy(receiver = null))
+                                        }
+                                        return@page
+                                    }
+                                }
+                                var bridge = component?.takeIf { source == MiAutoSource.ID }
+                                    ?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current) }
+                                try {
+                                    val result = runCatching {
+                                        CarUiCaster.start(ctx, component, rebuildDisplay = page.rebuild != 0, current = ::current)
+                                    }
+                                    val error = result.exceptionOrNull()
+                                    if (error is kotlinx.coroutines.CancellationException) throw error
+                                    publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
+                                        error is CarUiCaster.EncoderFallbackExhausted || (component != null && !CarUiCaster.running))
+                                    log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
+                                    if (CarUiCaster.running) {
+                                        if (source == MiAutoSource.ID && component != null && current()) {
+                                            // HyperOS can reject binding a stopped app until its launcher is visible.
+                                            if (bridge?.connected != true) {
+                                                bridge = MiAutoBridge.open(ctx, component.packageName, callbackOwner, ::current)
+                                            }
+                                            io.github.hypercar.carui.CarReceiverUi.state.value.effectiveUiNight?.let(MiAutoBridge::night)
+                                            log("MIAUTO: cross-app bridge ready=${bridge.connected}")
+                                        }
+                                        connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.UI_STARTED)
+                                        if (component == null) io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
+                                        CarUiCaster.monitor(ctx, diagnosticId, callbackOwner, component, ::current, ::publishVideoStatus)
+                                    }
+                                } finally {
+                                    bridge?.close()
+                                }
                             }
                         }
                     }

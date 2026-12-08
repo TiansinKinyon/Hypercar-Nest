@@ -35,6 +35,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -87,8 +89,10 @@ object CarUiCaster {
     internal val isYadeaSource: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    private val recoveryDisplay = MutableStateFlow<Int?>(null)
+    internal val projectionRecoveryDisplay = recoveryDisplay.asStateFlow()
     // Owned by lifecycle; retained across a media-engine restart until CarPlay disconnects.
-    private var miAutoPackage: String? = null
+    private var receiverPackage: String? = null
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
         val displayId: Int, val sampledForMs: Long, val uptime: Long, val state: String,
@@ -100,13 +104,100 @@ object CarUiCaster {
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
     suspend fun start(context: Context, component: ComponentName? = null,
-                      stopAppOnDisconnect: Boolean = false,
+                      rebuildDisplay: Boolean = false,
                       current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
-            if (stopAppOnDisconnect && component != null) miAutoPackage = component.packageName
+            if (rebuildDisplay && running) stopLocked()
             startLocked(context.applicationContext, ticket, component = component) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
+    }
+
+    internal suspend fun prepareProjectionReceiver(packageName: String?, otherPackages: List<String>,
+                                                    current: () -> Boolean): Boolean {
+        val ticket = lifecycle.ticket()
+        return lifecycle.start(ticket, current, { stopLocked() }) {
+            // Also stop receivers the user opened outside this projection session.
+            val toStop = (listOfNotNull(receiverPackage) + otherPackages).distinct().filter { it != packageName }
+            for (other in toStop) {
+                if (!current() || !forceStopReceiver(other)) return@start false
+                if (receiverPackage == other) receiverPackage = null
+            }
+            if (!current()) return@start false
+            receiverPackage = packageName
+            true
+        } == true
+    }
+
+    private suspend fun forceStopReceiver(packageName: String): Boolean {
+        val result = withContext(NonCancellable + Dispatchers.IO) {
+            ShizukuTools.exec("timeout 3 am force-stop --user current ${io.github.hypercar.shizuku.shellQuote(packageName)}",
+                timeoutMs = 3_500)
+        }
+        HyperCarRepo.log("CARUI: receiver force-stop package=$packageName exit=${result.code}")
+        return result.ok
+    }
+
+    internal suspend fun restoreApp(component: ComponentName, current: () -> Boolean): Boolean {
+        val ticket = lifecycle.ticket()
+        return lifecycle.start(ticket, current, { stopLocked() }) {
+            val id = displayId
+            val encoder = caster
+            fun active() = lifecycle.isCurrent(ticket) && current() && id == displayId
+            if (!running || id <= 0 || encoder == null || appComponent != component ||
+                displayService !== SpikeShell.userServiceBinder) return@start false
+            val packageName = component.packageName
+            val exactComponent = component.takeIf { it.packageName == io.github.hypercar.BuildConfig.APPLICATION_ID }
+                ?.flattenToString()
+            // The chooser shares HyperCar's package with the phone UI, so relaunch it by component.
+            val tasks = if (component.className == PhoneProjectionActivity::class.java.name) emptyList()
+                else MediaTaskWindow.snapshot().orEmpty()
+            val physicalTasks = tasks.filter { task ->
+                task.displayId == 0 && task.packageName == packageName &&
+                    tasks.none { it.rootId == task.rootId && it.packageName != packageName }
+            }
+            val physicalTask = physicalTasks.firstOrNull { it.visible } ?: physicalTasks.singleOrNull()
+            if (!active()) return@start false
+            if (physicalTask != null) {
+                val moved = ShizukuTools.exec("timeout 3 am display move-stack ${physicalTask.rootId} $id",
+                    timeoutMs = 3_500, canStart = ::active)
+                if (moved.ok && MediaTaskWindow.confirmLaunch(id, packageName, ::active, component = exactComponent) {}) {
+                    recoveryDisplay.value = null
+                    encoder.requestSyncFrame()
+                    return@start true
+                }
+            }
+            if (!active()) return@start false
+            val launch = SpikeDisplay.amStartLauncherOnDisplay(id, component.flattenToShortString(), fullscreen = true)
+            val visible = launch.ok && MediaTaskWindow.confirmLaunch(id, packageName, ::active, component = exactComponent) {}
+            if (visible) {
+                recoveryDisplay.value = null
+                encoder.requestSyncFrame()
+            }
+            visible
+        } == true
+    }
+
+    private suspend fun showProjectionRecovery(context: Context, id: Int, component: ComponentName,
+                                               ticket: Long, current: () -> Boolean) {
+        fun active() = current() && running && id == displayId && appComponent == component
+        lifecycle.start(ticket, ::active, { stopLocked() }) {
+            if (recoveryDisplay.value == id) return@start
+            val exactComponent = component.takeIf { it.packageName == context.packageName }?.flattenToString()
+            val tasks = MediaTaskWindow.snapshot() ?: return@start
+            if (!active() || MediaTaskWindow.projectionTaskVisible(tasks, id, component.packageName, exactComponent)) return@start
+            val recovery = ComponentName(context, ProjectionRecoveryActivity::class.java)
+            recoveryDisplay.value = id
+            var visible = false
+            try {
+                val launch = SpikeDisplay.amStartLauncherOnDisplay(id, recovery.flattenToShortString(), fullscreen = true)
+                visible = launch.ok && MediaTaskWindow.confirmLaunch(id, recovery.packageName, ::active,
+                    component = recovery.flattenToString()) {}
+                if (visible) caster?.requestSyncFrame()
+            } finally {
+                if (!visible) recoveryDisplay.value = null
+            }
+        }
     }
 
     suspend fun startForYadea(
@@ -264,6 +355,9 @@ object CarUiCaster {
         var lastLockState: String? = null
         var lastMapMode: MapPresentation? = null
         var followUpFrameAt = 0L
+        var nextProjectionProbe = 0L
+        var missingProjectionSamples = 0
+        val exactProjection = component?.takeIf { it.packageName == app.packageName }?.flattenToString()
         fun displayState(id: Int, display: Display?): String {
             val state = when (display?.state) {
                 Display.STATE_ON -> "ON"
@@ -421,6 +515,17 @@ object CarUiCaster {
                 val sourcePage = MapController.touchPageStamp()
                 val privateDisplayLost = privateHome?.active == false
                 val homeMissing = displays != null && id > 0 && display == null
+                if (component != null && running && id > 0 && display != null && recovery == null &&
+                    recoveryDisplay.value == null && now >= nextProjectionProbe && mainAlive && !keyguardShowing) {
+                    nextProjectionProbe = now + 1_000
+                    val tasks = MediaTaskWindow.snapshot()
+                    if (tasks == null || MediaTaskWindow.projectionTaskVisible(tasks, id, component.packageName, exactProjection)) {
+                        missingProjectionSamples = 0
+                    } else if (++missingProjectionSamples >= 2 && active()) {
+                        missingProjectionSamples = 0
+                        showProjectionRecovery(app, id, component, ticket, ::active)
+                    }
+                }
                 val privateHomeUnavailable = privateHome != null && (privateDisplayLost || homeMissing)
                 if (recovery == null && originalService != null &&
                     (originalService !== userService || (homeMissing && privateHome == null) ||
@@ -912,19 +1017,13 @@ object CarUiCaster {
         scope.launch { lifecycle.stop(retired) { stopLocked(idleDisplay = idleDisplay) } }
     }
 
-    internal suspend fun stopMiAutoSession() {
+    internal suspend fun stopProjectionReceiverSession() {
         val retired = lifecycle.retire()
         lifecycle.stop(retired) {
-            val packageName = miAutoPackage
-            miAutoPackage = null
+            val packageName = receiverPackage
+            receiverPackage = null
             try {
-                if (packageName != null) {
-                    val result = ShizukuTools.exec(
-                        "am force-stop --user current ${io.github.hypercar.shizuku.shellQuote(packageName)}",
-                        timeoutMs = 4_000,
-                    )
-                    HyperCarRepo.log("MIAUTO: CarPlay disconnect force-stop package=$packageName exit=${result.code}")
-                }
+                if (packageName != null) forceStopReceiver(packageName)
             } finally {
                 stopLocked()
             }
@@ -940,6 +1039,7 @@ object CarUiCaster {
         idleDisplay: MapPreview.ProjectionDisplay? = null,
         preserveAudioRecovery: Boolean = false,
     ) {
+        recoveryDisplay.value = null
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         if (!running && displayId < 0 && caster == null) return
         // Await surface detachment before destroying encoders; keep the map/navigation alive.

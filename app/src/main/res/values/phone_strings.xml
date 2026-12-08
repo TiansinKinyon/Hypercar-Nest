@@ -439,6 +439,16 @@
     <string name="phone_install_openhc">Install OpenHC on the device running HyperCar</string>
     <string name="phone_select_openhc">Select OpenHC</string>
     <string name="phone_openhc_selected">OpenHC selected</string>
+    <string name="phone_projection_choice_source">CarLink / HiCar</string>
+    <string name="phone_projection_source_details">Choose CarLink or HiCar on the CarPlay screen. Install MiAuto for CarLink or OpenHC for HiCar.</string>
+    <string name="phone_install_phone_projection_receiver">Install MiAuto or OpenHC on the device running HyperCar</string>
+    <string name="phone_projection_choose">Choose a phone connection</string>
+    <string name="phone_projection_receiver_missing">%1$s (not installed)</string>
+    <string name="phone_projection_choose_again">Choose CarLink or HiCar again</string>
+    <string name="phone_restore_projection">Restore to CarPlay display</string>
+    <string name="car_restore_projection">Restore display</string>
+    <string name="phone_projection_selected">CarLink / HiCar selected</string>
+    <string name="phone_select_projection">Select CarLink / HiCar</string>
     <string name="phone_miauto_selected">MiAuto selected</string>
     <string name="phone_select_miauto">Select MiAuto</string>
     <string name="phone_install_miauto">Install MiAuto on the device running HyperCar</string>

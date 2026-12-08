@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports the **HyperCar interface**, **Xiaomi CarWith**, **system CarLife+**, **MiAuto**, and **OpenHC (HiCar)**. Yadea supports navigation projection from the HyperCar interface, CarWith, and system CarLife+, with touch controls in the phone preview.
+HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. It sends maps, audio, and app screens to the vehicle and relays touch input. Wireless CarPlay supports the **HyperCar interface**, **Xiaomi CarWith**, **system CarLife+**, **MiAuto**, **OpenHC (HiCar)**, and **CarLink / HiCar**. Yadea supports navigation projection from the HyperCar interface, CarWith, and system CarLife+, with touch controls in the phone preview.
 
 [Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
 
@@ -16,7 +16,7 @@ HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea in
 
 ## Features
 
-- **Five projection sources.** The HyperCar interface provides maps, a music card, and a Dock. CarWith projects Xiaomi's interface. System CarLife+ uses the phone's built-in wireless CarLife+ connection. MiAuto and OpenHC open their respective apps full-screen on the CarPlay display. [System CarLife+ setup and validation](docs/SYSTEM-CARLIFE-SOURCE.md)
+- **Six projection sources.** The HyperCar interface provides maps, a music card, and a Dock. CarWith projects Xiaomi's interface. System CarLife+ uses the phone's built-in wireless CarLife+ connection. MiAuto and OpenHC open their respective apps full-screen on the CarPlay display. CarLink / HiCar adds an on-car receiver chooser. [System CarLife+ setup and validation](docs/SYSTEM-CARLIFE-SOURCE.md)
 - **Yadea instrument cluster projection.** Discover a cluster through Wi-Fi Direct or connect by IP. [Yadea setup](#yadea-instrument-cluster-projection)
 - **Maps and navigation.** The HyperCar interface supports installed copies of Amap, Baidu Maps, and Google Maps. Select a default under **Settings → Navigation → Default map** on the head unit. Drag the map card directly or open the map full-screen from the Dock. Both views use the same map task, which stays running across brief disconnects. Structured Amap data can supply turn prompts on the map card.
 - **Music controls.** Play, pause, skip tracks, and add favorites if the player allows it. Choose a default music app, start playback on connection, or open the player. After the head unit subscribes to iAP2 media updates and requests progress, progress updates once per second during playback. Seeking while paused and changing tracks trigger immediate updates. Progress-only updates reuse the current artwork.
@@ -58,6 +58,9 @@ Choose by hardware platform. Use **BMW ID9** for IDC23 and **BMW ID6** for NBT E
 | **System CarLife+** | A phone with built-in wireless CarLife+ that can connect. | Open the phone's car connectivity settings, start a wireless CarLife+ connection, and leave it waiting. Basic projection works without Shizuku and uses the phone microphone by default. |
 | **MiAuto** | MiAuto installed on the Android device running HyperCar, with Shizuku running and HyperCar authorized. | Select MiAuto under **Settings → Display & sound → Projection source** and connect CarPlay to open MiAuto full-screen. |
 | **OpenHC (HiCar)** | OpenHC installed on the Android device running HyperCar, with Shizuku running and HyperCar authorized. | Select OpenHC and connect CarPlay, then pair the HiCar phone in OpenHC. Choose a HiCar connection mode that keeps the CarPlay Wi-Fi link active. |
+| **CarLink / HiCar** | Install MiAuto or OpenHC on the device and authorize HyperCar in Shizuku. | Choose the receiver on the CarPlay display after connecting. Reopen the chooser from HyperCar Home. HyperCar stops the previous receiver before switching. |
+
+If a MiAuto, OpenHC, or CarLink / HiCar window returns to the physical screen, tap **Restore display** on the CarPlay display. HyperCar Home can also restore the projection.
 
 On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity options → CarWith → CarLife connection**. Some automatic Wi-Fi joins and Bluetooth reconnection features need Shizuku or system permissions. Menus for system CarLife+ vary by phone. [System CarLife+ setup](docs/SYSTEM-CARLIFE-SOURCE.md#使用)
 

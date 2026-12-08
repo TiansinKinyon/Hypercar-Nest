@@ -50,11 +50,14 @@ import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.session.StartupReadiness
 import io.github.hypercar.session.MiAutoSource
+import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.OpenHcSource
+import io.github.hypercar.session.PhoneProjectionSource
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
 import io.github.hypercar.ui.components.StatusHeroCard
+import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.ConnectionStageCard
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
@@ -116,6 +119,20 @@ fun HomeScreen(
         )
     }
     @Composable
+    fun ProjectionControls() {
+        if (snapshot.link !is io.github.hypercar.core.LinkState.Connected) return
+        if (startup.source != MiAutoSource.ID && startup.source != OpenHcSource.ID &&
+            startup.source != PhoneProjectionSource.ID) return
+        CapsuleButton(stringResource(R.string.phone_restore_projection), onClick = {
+            HyperCarRepo.restoreProjectionToCar(snapshot.connectionAttemptId)
+        }, modifier = Modifier.fillMaxWidth(), filled = false)
+        if (startup.source == PhoneProjectionSource.ID) {
+            CapsuleButton(stringResource(R.string.phone_projection_choose_again), onClick = {
+                HyperCarRepo.showPhoneProjectionChooser(snapshot.connectionAttemptId)
+            }, modifier = Modifier.fillMaxWidth(), filled = false)
+        }
+    }
+    @Composable
     fun Setup() {
         if (!startup.manualReady) {
             Text(stringResource(R.string.phone_first_setup_title), color = TextPrimary,
@@ -163,6 +180,7 @@ fun HomeScreen(
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
                     )
+                    ProjectionControls()
                     StatGrid(
                         snapshot = snapshot,
                         onOpenShizuku = onOpenShizukuSettings,
@@ -209,6 +227,7 @@ fun HomeScreen(
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
                 )
+                ProjectionControls()
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
                     snapshot = snapshot,
@@ -352,6 +371,7 @@ private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
         "car_ui" -> stringResource(R.string.phone_guide_hypercar_source)
         MiAutoSource.ID -> stringResource(R.string.phone_miauto_source_details)
         OpenHcSource.ID -> stringResource(R.string.phone_openhc_source_details)
+        PhoneProjectionSource.ID -> stringResource(R.string.phone_projection_source_details)
         "carwith" -> when (startup.carWithSourceProvider) {
             CarWithSourceProvider.Xiaomi -> stringResource(R.string.phone_guide_carwith_source)
             CarWithSourceProvider.Oppo -> stringResource(R.string.phone_guide_car_plus_source)

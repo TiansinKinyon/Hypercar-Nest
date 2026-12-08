@@ -88,6 +88,7 @@ import io.github.hypercar.session.CarLifeShortcutHost
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.MiAutoSource
 import io.github.hypercar.session.OpenHcSource
+import io.github.hypercar.session.PhoneProjectionSource
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.JoviCarLifeShortcut
 import io.github.hypercar.session.StartupRequirements
@@ -1566,6 +1567,7 @@ fun CarSourceSection(
                         add("system_carlife" to "CarLife+")
                         add(MiAutoSource.ID to "MiAuto")
                         add(OpenHcSource.ID to "OpenHC (HiCar)")
+                        add(PhoneProjectionSource.ID to stringResource(R.string.phone_projection_choice_source))
                     },
                     selected = current,
                     onSelect = ::selectSource,
@@ -1580,6 +1582,7 @@ fun CarSourceSection(
                     connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
                     current == MiAutoSource.ID -> stringResource(R.string.phone_miauto_source_details)
                     current == OpenHcSource.ID -> stringResource(R.string.phone_openhc_source_details)
+                    current == PhoneProjectionSource.ID -> stringResource(R.string.phone_projection_source_details)
                     current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
                     current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
                     current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
@@ -1695,6 +1698,17 @@ fun CarSourceSection(
                 stringResource(if (current == OpenHcSource.ID) R.string.phone_openhc_selected else R.string.phone_select_openhc),
                 onClick = { selectSource(OpenHcSource.ID) }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == OpenHcSource.ID,
+            )
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            Spacer(Modifier.height(16.dp))
+            Text(stringResource(R.string.phone_projection_choice_source), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.phone_projection_source_details),
+                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            CapsuleButton(
+                stringResource(if (current == PhoneProjectionSource.ID) R.string.phone_projection_selected else R.string.phone_select_projection),
+                onClick = { selectSource(PhoneProjectionSource.ID) }, enabled = !connected,
+                modifier = Modifier.fillMaxWidth(), filled = current == PhoneProjectionSource.ID,
             )
             if (!compact) {
                 Spacer(Modifier.height(8.dp))

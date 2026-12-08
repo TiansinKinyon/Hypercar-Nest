@@ -52,6 +52,14 @@ class StartupReadinessTest {
         assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider)
     }
 
+    @Test fun phoneProjectionChooserRequiresAtLeastOneReceiverAndShizuku() {
+        val chooser = ready.copy(source = PhoneProjectionSource.ID)
+        assertFalse(chooser.manualReady)
+        assertTrue(chooser.copy(miAutoInstalled = true).manualReady)
+        assertTrue(chooser.copy(openHcInstalled = true).automaticReady)
+        assertFalse(chooser.copy(openHcInstalled = true, shizukuReady = false).manualReady)
+    }
+
     @Test fun openHcRequiresItsOwnAppAndShizuku() {
         val openHc = ready.copy(source = OpenHcSource.ID, openHcInstalled = true)
         assertTrue(openHc.manualReady)

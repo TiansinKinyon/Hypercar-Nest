@@ -31,6 +31,7 @@ internal object MediaTaskWindow {
     data class Task(
         val id: Int, val bounds: String, val packageName: String, val displayId: Int,
         val rootId: Int, val visible: Boolean,
+        val component: String = "",
     )
 
     fun tasks(stacks: String): List<Task> = parseStacks(stacks).orEmpty()
@@ -49,8 +50,9 @@ internal object MediaTaskWindow {
                 if (root < 0) return null
                 val match = taskRow.find(row) ?: return null
                 val id = match.groupValues[1].toIntOrNull() ?: return null
-                val packageName = match.groupValues[2].substringBefore('/', missingDelimiterValue = "")
-                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true"))
+                val component = match.groupValues[2]
+                val packageName = component.substringBefore('/', missingDelimiterValue = "")
+                result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true", component))
             }
         }
         return result.takeIf { root >= 0 }
@@ -59,14 +61,27 @@ internal object MediaTaskWindow {
     fun visibleTask(stacks: String, displayId: Int, packageName: String): Task? =
         tasks(stacks).firstOrNull { it.displayId == displayId && it.packageName == packageName && it.visible }
 
+    fun projectionTaskVisible(tasks: List<Task>, displayId: Int, packageName: String,
+                              component: String? = null): Boolean = tasks.any { task ->
+        task.displayId == displayId && task.visible && task.packageName == packageName &&
+            (component == null || normalizedComponent(task.component) == normalizedComponent(component))
+    }
+
+    private fun normalizedComponent(component: String): String {
+        val activity = component.substringAfter('/', missingDelimiterValue = "")
+        return if (activity.startsWith('.')) component.substringBefore('/') + "/" + component.substringBefore('/') + activity
+            else component
+    }
+
     suspend fun confirmLaunch(
         displayId: Int,
         packageName: String,
         stillOpen: () -> Boolean,
         readStacks: suspend () -> String? = { readStackList() },
+        component: String? = null,
         prepareWindow: suspend () -> Unit,
     ): Boolean {
-        suspend fun taskVisible() = readStacks()?.let { visibleTask(it, displayId, packageName) } != null
+        suspend fun taskVisible() = readStacks()?.let { projectionTaskVisible(tasks(it), displayId, packageName, component) } == true
         repeat(4) { attempt ->
             if (!stillOpen()) return false
             if (taskVisible()) {

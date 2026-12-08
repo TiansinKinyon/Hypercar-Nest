@@ -66,6 +66,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "安装、启动 Shizuku 并授权 HyperCar" -> R.string.status_enable_shizuku
         "请先在运行 HyperCar 的设备上安装 MiAuto" -> R.string.phone_install_miauto
         "请先在运行 HyperCar 的设备上安装 OpenHC" -> R.string.phone_install_openhc
+        "请先在运行 HyperCar 的设备上安装 MiAuto 或 OpenHC" -> R.string.phone_install_phone_projection_receiver
         "安装并启用系统 CarWith 或 Car+" -> R.string.status_enable_carwith
         "本轮车联启动入口已不可用" -> R.string.status_vehicle_projection_entry_unavailable
         "选择车机画面来源" -> R.string.status_source

@@ -8,6 +8,10 @@ internal object MiAutoSource {
     const val ID = "miauto"
     private val packages = listOf("com.miauto.app", "com.miauto.app.preview", "com.miauto.app.debug")
 
+    fun installedPackages(context: Context): List<String> = packages.filter {
+        runCatching { context.packageManager.getApplicationInfo(it, 0) }.isSuccess
+    }
+
     fun launcher(context: Context): ComponentName? {
         val manager = context.packageManager
         val launchers = packages.mapNotNull { manager.getLaunchIntentForPackage(it)?.component }

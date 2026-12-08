@@ -439,6 +439,16 @@
     <string name="phone_install_openhc">请先在运行 HyperCar 的设备上安装 OpenHC</string>
     <string name="phone_select_openhc">选择 OpenHC</string>
     <string name="phone_openhc_selected">已选择 OpenHC</string>
+    <string name="phone_projection_choice_source">CarLink / HiCar</string>
+    <string name="phone_projection_source_details">连接后在 CarPlay 画面选择 CarLink 或 HiCar。CarLink 使用 MiAuto，HiCar 使用 OpenHC。</string>
+    <string name="phone_install_phone_projection_receiver">请先在运行 HyperCar 的设备上安装 MiAuto 或 OpenHC</string>
+    <string name="phone_projection_choose">选择手机连接方式</string>
+    <string name="phone_projection_receiver_missing">%1$s（未安装）</string>
+    <string name="phone_projection_choose_again">重新选择 CarLink 或 HiCar</string>
+    <string name="phone_restore_projection">恢复到 CarPlay 屏幕</string>
+    <string name="car_restore_projection">恢复显示</string>
+    <string name="phone_projection_selected">已选择 CarLink / HiCar</string>
+    <string name="phone_select_projection">选择 CarLink / HiCar</string>
     <string name="phone_miauto_selected">已选择 MiAuto</string>
     <string name="phone_select_miauto">选择 MiAuto</string>
     <string name="phone_install_miauto">请先在运行 HyperCar 的设备上安装 MiAuto</string>
