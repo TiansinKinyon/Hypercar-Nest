@@ -100,10 +100,11 @@ object CarUiCaster {
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
     suspend fun start(context: Context, component: ComponentName? = null,
+                      stopAppOnDisconnect: Boolean = false,
                       current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
-            if (component != null) miAutoPackage = component.packageName
+            if (stopAppOnDisconnect && component != null) miAutoPackage = component.packageName
             startLocked(context.applicationContext, ticket, component = component) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
@@ -610,7 +611,7 @@ object CarUiCaster {
         if (launch == null) {
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return if (component != null && homeId(created) > 0) {
-                "MiAuto 未能在 CarPlay 虚拟屏上打开，请查看诊断日志"
+                "${component.packageName} 未能在 CarPlay 虚拟屏上打开，请查看诊断日志"
             } else {
                 "shell 建屏失败: $created（bind=$bind）"
             }

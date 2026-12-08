@@ -5857,23 +5857,29 @@ object HyperCarRepo {
                                 }
                             }
                             if (!current()) return@launch
-                            val component = if (source == MiAutoSource.ID) {
-                                MiAutoSource.launcher(ctx) ?: run {
-                                    log("CARUI: 找不到 MiAuto 启动入口")
-                                    publishVideoStatus(null, true)
-                                    return@launch
-                                }
-                            } else null
-                            var bridge = component?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current) }
+                            val component = when (source) {
+                                MiAutoSource.ID -> MiAutoSource.launcher(ctx)
+                                OpenHcSource.ID -> OpenHcSource.launcher(ctx)
+                                else -> null
+                            }
+                            if (component == null && source in setOf(MiAutoSource.ID, OpenHcSource.ID)) {
+                                log("CARUI: 找不到画面来源 $source 的启动入口")
+                                publishVideoStatus(null, true)
+                                return@launch
+                            }
+                            var bridge = component?.takeIf { source == MiAutoSource.ID }
+                                ?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current) }
                             try {
-                                val result = runCatching { CarUiCaster.start(ctx, component, ::current) }
+                                val result = runCatching {
+                                    CarUiCaster.start(ctx, component, stopAppOnDisconnect = source == MiAutoSource.ID, current = ::current)
+                                }
                                 val error = result.exceptionOrNull()
                                 if (error is kotlinx.coroutines.CancellationException) throw error
                                 publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
                                     error is CarUiCaster.EncoderFallbackExhausted || (component != null && !CarUiCaster.running))
                                 log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
                                 if (CarUiCaster.running) {
-                                    if (component != null && current()) {
+                                    if (source == MiAutoSource.ID && component != null && current()) {
                                         // HyperOS can reject binding a stopped app until its launcher is visible.
                                         if (bridge?.connected != true) {
                                             bridge = MiAutoBridge.open(ctx, component.packageName, callbackOwner, ::current)

@@ -72,6 +72,7 @@
         <package android:name="com.miauto.app" />
         <package android:name="com.miauto.app.preview" />
         <package android:name="com.miauto.app.debug" />
+        <package android:name="io.github.gcbond.openhc" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

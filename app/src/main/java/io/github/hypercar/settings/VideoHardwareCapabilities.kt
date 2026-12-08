@@ -30,7 +30,7 @@ internal object VideoHardwareCapabilities {
     fun estimatePerformance(source: String, plan: VideoEncodingPlan, preferred: VideoCodec): VideoPerformance? {
         val codecs = codecInfos ?: return null
         return when (source) {
-            "car_ui", io.github.hypercar.session.MiAutoSource.ID -> {
+            "car_ui", io.github.hypercar.session.MiAutoSource.ID, io.github.hypercar.session.OpenHcSource.ID -> {
                 val attempt = plan.encoderAttempts(preferred, ::encoderSupport).firstOrNull { attempt ->
                     val candidate = attempt.plan
                     attempt.mode == VideoEncoderMode.HARDWARE_ONLY ||

@@ -73,5 +73,6 @@ object StartupRequirements {
         overlayAllowed = AppPermissions.hasOverlay(context),
         carPlusInstalled = canLaunchCarWith(context, CarWithSourceProvider.Oppo),
         miAutoInstalled = MiAutoSource.launcher(context) != null,
+        openHcInstalled = OpenHcSource.launcher(context) != null,
     )
 }

@@ -435,6 +435,10 @@
     <string name="phone_feedback_environment_summary">"HyperCar %1$s｜%2$s"</string>
     <string name="phone_feedback_target">"目标车机：%1$s（档案 %2$s）"</string>
     <string name="phone_miauto_source_details">在本机安装 MiAuto，并通过 Shizuku 授权 HyperCar。连接 CarPlay 后，MiAuto 将在车机上全屏显示。</string>
+    <string name="phone_openhc_source_details">在本机安装 OpenHC，并通过 Shizuku 授权 HyperCar。连接 CarPlay 后，OpenHC 会在车机全屏打开。请在 OpenHC 中配对 HiCar 手机。</string>
+    <string name="phone_install_openhc">请先在运行 HyperCar 的设备上安装 OpenHC</string>
+    <string name="phone_select_openhc">选择 OpenHC</string>
+    <string name="phone_openhc_selected">已选择 OpenHC</string>
     <string name="phone_miauto_selected">已选择 MiAuto</string>
     <string name="phone_select_miauto">选择 MiAuto</string>
     <string name="phone_install_miauto">请先在运行 HyperCar 的设备上安装 MiAuto</string>

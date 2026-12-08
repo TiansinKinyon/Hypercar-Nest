@@ -435,6 +435,10 @@
     <string name="phone_feedback_environment_summary">"HyperCar %1$s | %2$s"</string>
     <string name="phone_feedback_target">"Target head unit: %1$s (profile %2$s)"</string>
     <string name="phone_miauto_source_details">Install MiAuto on this device and authorize HyperCar in Shizuku. MiAuto opens full-screen on the CarPlay display.</string>
+    <string name="phone_openhc_source_details">Install OpenHC on this device and authorize HyperCar in Shizuku. OpenHC opens full-screen on the CarPlay display. Pair your HiCar phone in OpenHC.</string>
+    <string name="phone_install_openhc">Install OpenHC on the device running HyperCar</string>
+    <string name="phone_select_openhc">Select OpenHC</string>
+    <string name="phone_openhc_selected">OpenHC selected</string>
     <string name="phone_miauto_selected">MiAuto selected</string>
     <string name="phone_select_miauto">Select MiAuto</string>
     <string name="phone_install_miauto">Install MiAuto on the device running HyperCar</string>

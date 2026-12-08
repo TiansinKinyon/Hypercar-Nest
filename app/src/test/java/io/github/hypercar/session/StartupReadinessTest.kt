@@ -52,6 +52,14 @@ class StartupReadinessTest {
         assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider)
     }
 
+    @Test fun openHcRequiresItsOwnAppAndShizuku() {
+        val openHc = ready.copy(source = OpenHcSource.ID, openHcInstalled = true)
+        assertTrue(openHc.manualReady)
+        assertTrue(openHc.automaticReady)
+        assertFalse(openHc.copy(openHcInstalled = false, miAutoInstalled = true).manualReady)
+        assertFalse(openHc.copy(shizukuReady = false).manualReady)
+    }
+
     @Test fun systemCarLifeDoesNotRequireXiaomiPackageOrShizuku() {
         val system=ready.copy(source="system_carlife",shizukuReady=false,carWithInstalled=false)
         assertTrue(system.manualReady)

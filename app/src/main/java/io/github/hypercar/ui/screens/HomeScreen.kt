@@ -50,6 +50,7 @@ import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.session.StartupReadiness
 import io.github.hypercar.session.MiAutoSource
+import io.github.hypercar.session.OpenHcSource
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
@@ -350,6 +351,7 @@ private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
     val sourceTip = when (source) {
         "car_ui" -> stringResource(R.string.phone_guide_hypercar_source)
         MiAutoSource.ID -> stringResource(R.string.phone_miauto_source_details)
+        OpenHcSource.ID -> stringResource(R.string.phone_openhc_source_details)
         "carwith" -> when (startup.carWithSourceProvider) {
             CarWithSourceProvider.Xiaomi -> stringResource(R.string.phone_guide_carwith_source)
             CarWithSourceProvider.Oppo -> stringResource(R.string.phone_guide_car_plus_source)
