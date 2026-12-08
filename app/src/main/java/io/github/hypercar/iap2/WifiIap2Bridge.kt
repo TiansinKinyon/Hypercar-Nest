@@ -203,12 +203,13 @@ object WifiIap2Bridge {
             callControlEnabled = callControlEnabled,
             onCallStateWritten = { state -> if (callControlEnabled) HyperCarRepo.noteHfpIap2CallState(id, state.name) },
             onCallCommand = { command, startedAtMillis, current ->
-                if (HyperCarRepo.miAutoSessionActive) {
+                if (HyperCarRepo.receiverBridgeActive) {
                     if (!closed && current()) {
+                        val callId = if (HyperCarRepo.openHcSessionActive) "openhc" else "miauto"
                         when (command) {
-                            is Iap2CallCommand.Accept -> if (!command.endAndAccept && (command.id == null || command.id == "miauto"))
+                            is Iap2CallCommand.Accept -> if (!command.endAndAccept && (command.id == null || command.id == callId))
                                 io.github.hypercar.session.MiAutoBridge.key(0xb0020)
-                            is Iap2CallCommand.End -> if (command.id == null || command.id == "miauto")
+                            is Iap2CallCommand.End -> if (command.id == null || command.id == callId)
                                 io.github.hypercar.session.MiAutoBridge.key(0xb0026)
                             else -> Unit
                         }

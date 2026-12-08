@@ -33,8 +33,9 @@ import kotlin.math.roundToLong
 internal object MiAutoBridge {
     private val active = AtomicReference<Session?>()
 
-    suspend fun open(context: Context, packageName: String, engine: Long, current: () -> Boolean): Session {
-        val session = Session(context.applicationContext, packageName, engine, current)
+    suspend fun open(context: Context, packageName: String, engine: Long, current: () -> Boolean,
+                     openHc: Boolean = false): Session {
+        val session = Session(context.applicationContext, packageName, engine, current, openHc)
         active.getAndSet(session)?.close()
         try {
             session.open()
@@ -55,7 +56,7 @@ internal object MiAutoBridge {
         val call = session?.linkedCall()
         return Iap2CallSample.Known(call?.state ?: Iap2CallState.DISCONNECTED,
             startedAt = startedAt, calls = listOfNotNull(call)) {
-            HyperCarRepo.miAutoSessionActive && active.get() === session && session?.linkedCall() === call
+            HyperCarRepo.receiverBridgeActive && active.get() === session && session?.linkedCall() === call
         }
     }
     fun nowPlaying(): Iap2NowPlaying? = active.get()?.takeIf { it.linkedToPhone }?.music
@@ -81,6 +82,7 @@ internal object MiAutoBridge {
 
     class Session(
         private val context: Context, val packageName: String, private val engine: Long, private val current: () -> Boolean,
+        private val openHc: Boolean,
     ) : ServiceConnection {
         private val uid = context.packageManager.getApplicationInfo(packageName, 0).uid
         private val reply = Messenger(Handler(Looper.getMainLooper(), ::receive))
@@ -101,6 +103,7 @@ internal object MiAutoBridge {
         @Volatile private var cue: NavigationCue? = null
         @Volatile private var cueAt = 0L
         @Volatile private var image: Frame? = null
+        @Volatile private var mirrorGeneration: Long? = null
         @Volatile var music: Iap2NowPlaying? = null
             private set
         val connected: Boolean get() = !closed && active.get() === this && attached && current()
@@ -108,7 +111,7 @@ internal object MiAutoBridge {
         fun linkedCall() = call.takeIf { linkedToPhone }
 
         suspend fun open() {
-            val intent = Intent().setComponent(ComponentName(packageName, Wire.SERVICE))
+            val intent = Intent().setComponent(ComponentName(packageName, if (openHc) OpenHcSource.BRIDGE_SERVICE else Wire.SERVICE))
             bound = runCatching { context.bindService(intent, this, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
             if (bound) withTimeoutOrNull(1200) { ready.await() }
         }
@@ -174,7 +177,7 @@ internal object MiAutoBridge {
                 Wire.CALL -> {
                     val state = Iap2CallState.entries.firstOrNull { it.wireValue == msg.arg1 }
                     call = state?.takeUnless { it == Iap2CallState.DISCONNECTED }?.let {
-                        Iap2CallReport(it, id = "miauto",
+                        Iap2CallReport(it, id = if (openHc) OpenHcSource.ID else MiAutoSource.ID,
                             number = msg.data.getString("number")?.takeIf(String::isNotBlank),
                             name = msg.data.getString("name")?.takeIf(String::isNotBlank))
                     }
@@ -183,7 +186,9 @@ internal object MiAutoBridge {
                 Wire.LINK -> updateCarLink(msg.arg1 != 0)
                 Wire.CLUSTER_FRAME -> HudSourceWrites.publish {
                     if (!linkedToPhone) return@publish
-                    val generation = navigation()?.routeGeneration ?: return@publish
+                    val generation = if (openHc) {
+                        mirrorGeneration ?: NavigationRouteGenerations.next().also { mirrorGeneration = it }
+                    } else navigation()?.routeGeneration ?: return@publish
                     val jpeg = msg.data.getByteArray("jpeg")?.takeIf { it.size in 1..Wire.MAX_ARTWORK } ?: return@publish
                     image = Frame(jpeg, generation, SystemClock.elapsedRealtime())
                 }
@@ -192,7 +197,8 @@ internal object MiAutoBridge {
         }
 
         fun navigation() = cue?.takeIf { linkedToPhone && SystemClock.elapsedRealtime() - cueAt in 0..90_000L }
-        fun frame() = image?.takeIf { it.generation == navigation()?.routeGeneration &&
+        fun frame() = image?.takeIf { linkedToPhone &&
+            it.generation == (if (openHc) mirrorGeneration else navigation()?.routeGeneration) &&
             SystemClock.elapsedRealtime() - it.sampledAt in 0..4_000L }
 
         fun night(value: Boolean) {
@@ -219,13 +225,17 @@ internal object MiAutoBridge {
                 return
             }
             if (data.size !in 2..Wire.MAX_PCM || data.size % 2 != 0 || rate !in 8000..48000) return
-            if (!startVoice()) return
-            if (recording) sendRaw(Wire.MICROPHONE, rate, data = Bundle().apply { putByteArray("pcm", data) })
+            if (!openHc && !startVoice()) return
+            if (recording) sendRaw(Wire.MICROPHONE, rate, data = Bundle().apply {
+                putByteArray("pcm", data)
+                putLong("sentAtMs", SystemClock.elapsedRealtime())
+            })
         }
 
         @Synchronized private fun updateCarLink(connected: Boolean) {
             linked = connected
             if (!connected) {
+                mirrorGeneration = null
                 recording = false
                 micStarted = false
                 lastGpsTimestamp = Long.MIN_VALUE
@@ -265,11 +275,12 @@ internal object MiAutoBridge {
             val playing = data.getBoolean("playing")
             val elapsed = data.getLong("elapsed").coerceAtLeast(0L)
             return Iap2NowPlaying(data.getString("title").orEmpty(), data.getString("artist").orEmpty(),
-                data.getString("album").orEmpty(), appName = "MiAuto",
+                data.getString("album").orEmpty(), appName = if (openHc) "OpenHC" else "MiAuto",
                 durationMs = data.getLong("duration").coerceAtLeast(0L), elapsedMs = elapsed,
                 status = if (playing) 1 else 2, appBundleId = packageName,
                 artwork = data.getByteArray("artwork")?.takeIf { it.size in 1..Wire.MAX_ARTWORK },
-                positionAnchor = MediaPlaybackPositionAnchor(elapsed, System.nanoTime() / 1_000_000L, if (playing) 1f else 0f))
+                positionAnchor = if (openHc) null else
+                    MediaPlaybackPositionAnchor(elapsed, System.nanoTime() / 1_000_000L, if (playing) 1f else 0f))
         }
     }
 

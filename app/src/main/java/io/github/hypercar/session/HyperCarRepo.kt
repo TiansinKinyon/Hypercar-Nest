@@ -391,7 +391,7 @@ object HyperCarRepo {
                     }
                     override fun onReceiverAudioTake(taken: Boolean) {
                         val ticket = engineCallbacks.receiverAudioTake(callbackOwner, taken) ?: return
-                        if (miAutoSessionActive) {
+                        if (receiverBridgeActive) {
                             MiAutoBridge.audioTaken(taken)
                             return
                         }
@@ -590,6 +590,10 @@ object HyperCarRepo {
     internal val miAutoSessionActive: Boolean get() =
         hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
             activeProjectionSource(projectionPage.value) == MiAutoSource.ID
+    internal val openHcSessionActive: Boolean get() =
+        hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
+            activeProjectionSource(projectionPage.value) == OpenHcSource.ID
+    internal val receiverBridgeActive: Boolean get() = miAutoSessionActive || openHcSessionActive
 
     internal val phoneProjectionChooserActive: Boolean get() =
         sessionLive.get() && sessionCarSource == PhoneProjectionSource.ID && projectionPage.value.receiver == null
@@ -951,12 +955,12 @@ object HyperCarRepo {
         selfNavigationProvider == io.github.hypercar.carui.MapProvider.GOOGLE
     internal val hudNavigationAllowed: Boolean get() = hudSessionEnabled && hasCurrentSession &&
         sessionCarSource == SettingsStore.carSource &&
-        (sessionCarLifeMode || miAutoSessionActive || selfAmapOutputsAvailable || selfGoogleOutputsAvailable)
+        !openHcSessionActive && (sessionCarLifeMode || miAutoSessionActive || selfAmapOutputsAvailable || selfGoogleOutputsAvailable)
     internal val googleHudNavigationAllowed: Boolean get() =
         hudSessionEnabled && hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
             !sessionCarLifeMode && !miAutoSessionActive && selfGoogleOutputsAvailable
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
-    internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode && !miAutoSessionActive &&
+    internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode && !receiverBridgeActive &&
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, carWithEntries.provider(connectionAttemptId))
@@ -964,7 +968,7 @@ object HyperCarRepo {
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
-    internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed || miAutoSessionActive
+    internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed || receiverBridgeActive
 
     internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,
@@ -5812,7 +5816,7 @@ object HyperCarRepo {
                     val diagnosticId = connectionAttemptId
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
-                    if (!miAutoSessionActive) MusicBridge.onCarConnected(callbackOwner)
+                    if (!receiverBridgeActive) MusicBridge.onCarConnected(callbackOwner)
                     streaming = true
                     val mac = sessionReceiverMac ?: iap2?.activePeerAddress ?: aclCarMac ?: SettingsStore.targetCarMac
                     val receiverName = knownReceiverName(
@@ -5933,8 +5937,9 @@ object HyperCarRepo {
                                         return@page
                                     }
                                 }
-                                var bridge = component?.takeIf { source == MiAutoSource.ID }
-                                    ?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current) }
+                                val bridgeSource = source == MiAutoSource.ID || source == OpenHcSource.ID
+                                var bridge = component?.takeIf { bridgeSource }
+                                    ?.let { MiAutoBridge.open(ctx, it.packageName, callbackOwner, ::current, openHc = source == OpenHcSource.ID) }
                                 try {
                                     val result = runCatching {
                                         CarUiCaster.start(ctx, component, rebuildDisplay = page.rebuild != 0, current = ::current)
@@ -5945,13 +5950,15 @@ object HyperCarRepo {
                                         error is CarUiCaster.EncoderFallbackExhausted || (component != null && !CarUiCaster.running))
                                     log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
                                     if (CarUiCaster.running) {
-                                        if (source == MiAutoSource.ID && component != null && current()) {
+                                        if (bridgeSource && component != null && current()) {
                                             // HyperOS can reject binding a stopped app until its launcher is visible.
                                             if (bridge?.connected != true) {
-                                                bridge = MiAutoBridge.open(ctx, component.packageName, callbackOwner, ::current)
+                                                bridge = MiAutoBridge.open(ctx, component.packageName, callbackOwner, ::current, openHc = source == OpenHcSource.ID)
                                             }
-                                            io.github.hypercar.carui.CarReceiverUi.state.value.effectiveUiNight?.let(MiAutoBridge::night)
-                                            log("MIAUTO: cross-app bridge ready=${bridge.connected}")
+                                            if (source == MiAutoSource.ID) {
+                                                io.github.hypercar.carui.CarReceiverUi.state.value.effectiveUiNight?.let(MiAutoBridge::night)
+                                            }
+                                            log("CARUI: $source cross-app bridge ready=${bridge.connected}")
                                         }
                                         connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.UI_STARTED)
                                         if (component == null) io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
@@ -6039,8 +6046,9 @@ object HyperCarRepo {
 
         override fun onReceiverUi(kind: String, payload: String) {
             if (!sessionCarLifeMode) io.github.hypercar.carui.CarReceiverUi.handle(kind, payload)
-            if (miAutoSessionActive) {
+            if (receiverBridgeActive) {
                 val ui = io.github.hypercar.carui.CarReceiverUi.state.value
+                if (openHcSessionActive) return
                 if (kind == "uiAppearanceUpdate") ui.effectiveUiNight?.let(MiAutoBridge::night)
                 ui.route?.let { route ->
                     val key = when (route.value) {
@@ -6060,12 +6068,13 @@ object HyperCarRepo {
             val attempt = connectionAttemptId
             val engine = RustCoreBridge.nativeVoiceKeyToken()
             val context = appContext()
-            if (miAutoSessionActive) return action@{
-                if (engine == 0L || !miAutoSessionActive || connectionAttemptId != attempt ||
+            if (receiverBridgeActive) return action@{
+                if (engine == 0L || !receiverBridgeActive || connectionAttemptId != attempt ||
                     RustCoreBridge.nativeVoiceKeyToken() != engine) return@action
                 val consoleKey = io.github.hypercar.carui.CarConsoleKey.fromInput(usage)
-                if (consoleKey != null) CarUiCaster.onConsoleKey(consoleKey)
-                else MiAutoBridge.key(usage)
+                if (consoleKey == null) MiAutoBridge.key(usage)
+                else if (!openHcSessionActive || CarUiCaster.projectionRecoveryDisplay.value != null ||
+                    !MiAutoBridge.key(usage)) CarUiCaster.onConsoleKey(consoleKey)
             }
             val track = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
             val callEpoch = io.github.hypercar.carui.CarCallPopup.epoch()
@@ -6096,7 +6105,7 @@ object HyperCarRepo {
 
         override fun onMicrophonePcm(owner: Long, token: Long, pcm: ByteArray, rate: Int, end: Boolean) {
             val attempt = connectionAttemptId
-            if (miAutoSessionActive) {
+            if (receiverBridgeActive) {
                 if (RustCoreBridge.nativeVoiceKeyToken() == owner) MiAutoBridge.microphone(pcm, rate, end)
                 return
             }
@@ -6109,7 +6118,7 @@ object HyperCarRepo {
 
         override fun onVoiceAssistant() {
             val attempt = connectionAttemptId
-            if (miAutoSessionActive) {
+            if (receiverBridgeActive) {
                 MiAutoBridge.startVoice()
                 return
             }
@@ -6176,7 +6185,7 @@ object HyperCarRepo {
             } else mediaKeyGateDiagnostic(if (token == 0L) "voice-no-token" else "voice-session-changed")
             return null
         }
-        if (miAutoSessionActive) {
+        if (receiverBridgeActive) {
             MiAutoBridge.key(usage)
             return null
         }

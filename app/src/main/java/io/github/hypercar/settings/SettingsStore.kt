@@ -617,6 +617,7 @@ object SettingsStore {
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
             append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
             val miAutoVoice = carSource == io.github.hypercar.session.MiAutoSource.ID ||
+                carSource == io.github.hypercar.session.OpenHcSource.ID ||
                 carSource == io.github.hypercar.session.PhoneProjectionSource.ID
             append("\"miauto_voice\":").append(!carWithSource && miAutoVoice).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && !carWithSource &&

@@ -82,6 +82,7 @@ class ClusterMapEncoder private constructor(
             val now = SystemClock.elapsedRealtime()
             val route = when {
                 HyperCarRepo.miAutoSessionActive -> miAutoRoute.update(io.github.hypercar.session.MiAutoBridge.navigation())
+                HyperCarRepo.openHcSessionActive -> miAutoRoute.update(null)
                 HyperCarRepo.carWithInstrumentMapAllowed -> carWithRoute.update(CarWithNavigation.snapshot())
                 else -> navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
             }
@@ -89,14 +90,14 @@ class ClusterMapEncoder private constructor(
         }
 
         private fun currentMap(): MapInput? = when {
-            HyperCarRepo.miAutoSessionActive -> io.github.hypercar.session.MiAutoBridge.frameGeneration()?.let(::MiAutoMap)
+            HyperCarRepo.receiverBridgeActive -> io.github.hypercar.session.MiAutoBridge.frameGeneration()?.let(::MiAutoMap)
             HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.let(::CarWithMap)
             else -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
         }
 
         internal fun foregroundEntry(): Long {
             if (CarReceiverUi.state.value.limits.blockMapApp) return 0
-            if (HyperCarRepo.miAutoSessionActive) return io.github.hypercar.session.MiAutoBridge.frameGeneration() ?: 0L
+            if (HyperCarRepo.receiverBridgeActive) return io.github.hypercar.session.MiAutoBridge.frameGeneration() ?: 0L
             if (HyperCarRepo.carWithInstrumentMapAllowed) return CarWithInstrumentMap.foregroundEntry * 2
             if (!HyperCarRepo.mapNavigationAllowed) return 0
             val page = MapController.touchPageStamp()

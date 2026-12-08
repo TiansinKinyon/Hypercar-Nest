@@ -132,7 +132,7 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
     }
 
     fun snapshot(): Iap2CallSample {
-        if (io.github.hypercar.session.HyperCarRepo.miAutoSessionActive) return io.github.hypercar.session.MiAutoBridge.callSample()
+        if (io.github.hypercar.session.HyperCarRepo.receiverBridgeActive) return io.github.hypercar.session.MiAutoBridge.callSample()
         val active = observation ?: return Iap2CallSample.Unavailable
         val sample = active.sample
         val telecomCalls = if (active.mayReadTelecomCalls) Iap2InCallService.snapshot() else null
