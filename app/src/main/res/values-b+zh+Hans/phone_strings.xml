@@ -452,6 +452,7 @@
     <string name="phone_projection_choose_again">重新选择 CarLink 或 HiCar</string>
     <string name="phone_restore_projection">恢复到 CarPlay 屏幕</string>
     <string name="car_restore_projection">恢复显示</string>
+    <string name="car_projection_on_device">投屏画面已移至设备屏幕</string>
     <string name="phone_projection_selected">已选择互联聚合</string>
     <string name="phone_select_projection">选择互联聚合</string>
     <string name="phone_miauto_selected">已选择 MiAuto (CarLink)</string>

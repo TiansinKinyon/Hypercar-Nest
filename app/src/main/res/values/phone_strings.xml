@@ -452,6 +452,7 @@
     <string name="phone_projection_choose_again">Choose CarLink or HiCar again</string>
     <string name="phone_restore_projection">Restore to CarPlay display</string>
     <string name="car_restore_projection">Restore display</string>
+    <string name="car_projection_on_device">Projection is on the device screen</string>
     <string name="phone_projection_selected">Projection Hub selected</string>
     <string name="phone_select_projection">Select Projection Hub</string>
     <string name="phone_miauto_selected">MiAuto (CarLink) selected</string>

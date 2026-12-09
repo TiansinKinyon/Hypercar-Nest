@@ -1,13 +1,11 @@
 package io.github.hypercar.carui
 
-import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
@@ -33,26 +31,15 @@ class PhoneProjectionActivity : ComponentActivity() {
         })
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.systemBars())
-        val padding = (24 * resources.displayMetrics.density).toInt()
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(Color.rgb(20, 24, 32))
-        }
-        val title = TextView(this).apply {
-            setText(R.string.phone_projection_choose)
-            setTextColor(Color.WHITE)
-            textSize = 24f
-            gravity = Gravity.CENTER
-        }
-        panel.addView(title)
+        val panel = projectionPanel(R.string.phone_projection_choose)
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        panel.addView(buttons, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = padding })
+        panel.addView(buttons, LinearLayout.LayoutParams(
+            projectionDp(resources.configuration.screenWidthDp.coerceIn(48, 528) - 48),
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = projectionDp(20) })
         addReceiver(buttons, "CarLink", MiAutoSource.ID, MiAutoSource.launcher(this) != null)
         addReceiver(buttons, "HiCar", OpenHcSource.ID, OpenHcSource.launcher(this) != null)
         setContentView(panel)
@@ -60,16 +47,17 @@ class PhoneProjectionActivity : ComponentActivity() {
     }
 
     private fun addReceiver(row: LinearLayout, label: String, source: String, installed: Boolean) {
-        val button = Button(this).apply {
-            text = if (installed) label else getString(R.string.phone_projection_receiver_missing, label)
-            textSize = 19f
-            minHeight = (72 * resources.displayMetrics.density).toInt()
+        val title = if (installed) label else getString(R.string.phone_projection_receiver_missing, label)
+        val button = projectionButton(title).apply {
             isEnabled = installed
             setOnClickListener {
                 if (chooserCurrent()) HyperCarRepo.selectPhoneProjectionReceiver(source)
             }
         }
-        row.addView(button, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(button, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = projectionDp(6)
+            marginEnd = projectionDp(6)
+        })
         if (installed) sourceButtons.add(button)
     }
 
@@ -91,8 +79,13 @@ class PhoneProjectionActivity : ComponentActivity() {
         if (event.keyCode == KeyEvent.KEYCODE_TAB && sourceButtons.size > 1) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 val current = sourceButtons.indexOfFirst { it === currentFocus }
-                val step = if (event.isShiftPressed) -1 else 1
-                sourceButtons[Math.floorMod(current + step, sourceButtons.size)].requestFocus()
+                val next = when {
+                    current < 0 && event.isShiftPressed -> sourceButtons.lastIndex
+                    current < 0 -> 0
+                    event.isShiftPressed -> Math.floorMod(current - 1, sourceButtons.size)
+                    else -> (current + 1) % sourceButtons.size
+                }
+                if (!sourceButtons[next].requestFocus()) return super.dispatchKeyEvent(event)
             }
             return true
         }

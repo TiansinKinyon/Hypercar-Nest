@@ -1,10 +1,7 @@
 package io.github.hypercar.carui
 
-import android.graphics.Color
 import android.os.Bundle
-import android.view.Gravity
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -32,21 +29,19 @@ class ProjectionRecoveryActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = Unit
         })
-        val button = Button(this).apply {
-            setText(R.string.car_restore_projection)
-            textSize = 24f
-            minWidth = (224 * resources.displayMetrics.density).toInt()
-            minHeight = (88 * resources.displayMetrics.density).toInt()
+        val button = projectionButton(getText(R.string.car_restore_projection), primary = true).apply {
+            minimumWidth = projectionDp(248)
             setOnClickListener {
                 if (isOnRecoveryDisplay()) {
                     HyperCarRepo.restoreProjectionToCar(HyperCarRepo.snapshots.value.connectionAttemptId)
                 }
             }
         }
-        setContentView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.rgb(20, 24, 32))
-            addView(button)
+        setContentView(projectionPanel(R.string.car_projection_on_device).apply {
+            addView(button, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = projectionDp(20) })
         })
         button.requestFocus()
         lifecycleScope.launch {
