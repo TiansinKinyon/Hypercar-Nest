@@ -7,6 +7,7 @@ import io.github.hypercar.bridge.CarLinkBridge
 internal object MiAutoSource {
     const val ID = "miauto"
     private val packages = listOf("com.miauto.app", "com.miauto.app.preview", "com.miauto.app.debug")
+    fun ownsPackage(packageName: String) = packageName in packages
 
     fun installedPackages(context: Context): List<String> = packages.filter {
         runCatching { context.packageManager.getApplicationInfo(it, 0) }.isSuccess

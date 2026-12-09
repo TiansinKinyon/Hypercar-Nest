@@ -1308,7 +1308,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNa
 ) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushOpenHcAssistantAudio(
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushBridgeAssistantAudio(
     env: JNIEnv, _class: JClass, token: jlong, pcm: JByteArray, rate: jint, channels: jint, init: jboolean,
 ) {
     if !(8_000..=48_000).contains(&rate) || !(1..=2).contains(&channels) { return; }
@@ -1326,7 +1326,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushOpe
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopOpenHcAssistantAudio(
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopBridgeAssistantAudio(
     _env: JNIEnv, _class: JClass, token: jlong,
 ) {
     if let Some(handle) = ENGINE.lock().as_ref()

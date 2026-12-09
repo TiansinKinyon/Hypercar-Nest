@@ -493,7 +493,7 @@ object HyperCarRepo {
     /** 当前车机档案（设置里可切换；每次连接重新读取）。 */
     @Volatile private var sessionProfile: HeadUnitProfile? = null
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
-    internal fun supportsOpenHcAudio(): Boolean = headUnitProfile.airplayAudioEnabled
+    internal fun supportsReceiverAudio(): Boolean = headUnitProfile.airplayAudioEnabled
     private val headUnitProfile: HeadUnitProfile
         get() = sessionProfile ?: HeadUnitProfiles.current().withSelectedCaffCompatibility()
 

@@ -13,6 +13,17 @@ class PlaybackCaptureLifecycleTest {
         assertThrows(IllegalArgumentException::class.java) { playbackAppRules(1000, 12, split = true) }
     }
 
+    @Test fun assistantAndNavigationHaveDisjointAppCaptureRules() {
+        assertEquals(
+            listOf(
+                PlaybackUidRule(10314, false, 12, true, setOf(16)),
+                PlaybackUidRule(10314, false, 12),
+                PlaybackUidRule(10314, false, 16),
+            ),
+            playbackAppRules(10314, 12, split = true, assistantUsage = 16),
+        )
+    }
+
     @Test fun navigation_and_media_rules_partition_the_target_uid_without_overlap() {
         val rules = playbackUidRules(10314)
         assertEquals(2, rules.size)

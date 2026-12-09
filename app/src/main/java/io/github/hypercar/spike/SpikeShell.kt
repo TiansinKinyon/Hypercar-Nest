@@ -103,6 +103,8 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAppAudioCapture(owner: IBinder, uid: Int, splitNavigation: Boolean): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAppAudioCapture(owner, uid, splitNavigation)
+    fun startMiAutoAudioCapture(owner: IBinder, uid: Int): Array<android.os.ParcelFileDescriptor>? =
+        service?.startMiAutoAudioCapture(owner, uid)
 
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)

@@ -15,6 +15,8 @@ import android.os.Messenger
 import android.os.SystemClock
 import io.github.hypercar.bridge.CarLinkBridge as Wire
 import io.github.hypercar.carui.MediaPlaybackPositionAnchor
+import io.github.hypercar.carui.MediaPlaybackDetails
+import io.github.hypercar.carui.CarAudioCapture
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.iap2.Iap2CallReport
 import io.github.hypercar.iap2.Iap2CallSample
@@ -55,6 +57,22 @@ internal object MiAutoBridge {
     fun vehicleGps(fix: MiAutoVehicleGps) { active.get()?.vehicleGps(fix) }
     fun night(night: Boolean) { active.get()?.night(night) }
     fun audioTaken(taken: Boolean) { active.get()?.audioTaken(taken) }
+    fun assistantRoutingChanged(packageName: String, enabled: Boolean) {
+        active.get()?.takeIf { it.packageName == packageName }?.assistantRouting(enabled)
+    }
+    fun capturedAssistantPcm(packageName: String, pcm: ShortArray) {
+        val session = active.get()?.takeIf { it.packageName == packageName && it.linkedToPhone } ?: return
+        val bytes = ByteArray(pcm.size * 2)
+        for (index in pcm.indices) {
+            val value = pcm[index].toInt()
+            bytes[index * 2] = value.toByte()
+            bytes[index * 2 + 1] = (value shr 8).toByte()
+        }
+        session.receiveAssistantAudio(bytes, 48_000, 2)
+    }
+    fun capturedAssistantEnded(packageName: String) {
+        active.get()?.takeIf { it.packageName == packageName }?.stopAssistantAudio()
+    }
     fun callSample(): Iap2CallSample {
         val session = active.get()
         val startedAt = System.nanoTime() / 1_000_000L
@@ -102,9 +120,12 @@ internal object MiAutoBridge {
         @Volatile var call: Iap2CallReport? = null
             private set
         @Volatile private var linked = false
+        @Volatile private var miAutoPhoneFlags: Int? = null
+        @Volatile private var miAutoReportedCall: Iap2CallReport? = null
+        private var miAutoFocus = emptyMap<Int, Int>()
         @Volatile private var openHcKeysReady: Boolean? = null
         private var openHcAssistantActive = false
-        private val audioToken = if (openHc) RustCoreBridge.nativeVoiceKeyToken() else 0L
+        private val audioToken = RustCoreBridge.nativeVoiceKeyToken()
         private var assistantFormat: Pair<Int, Int>? = null
         private val assistantStop = Runnable { stopAssistantAudio() }
         private var callEndpoint: OpenHcCallAudio? = null
@@ -123,7 +144,7 @@ internal object MiAutoBridge {
             private set
         val connected: Boolean get() = !closed && active.get() === this && attached && current()
         val linkedToPhone: Boolean get() = connected && linked
-        fun linkedCall() = call.takeIf { linkedToPhone }
+        fun linkedCall() = (call ?: miAutoReportedCall).takeIf { linkedToPhone }
 
         suspend fun open() {
             val intent = Intent().setComponent(ComponentName(packageName, if (openHc) OpenHcSource.BRIDGE_SERVICE else Wire.SERVICE))
@@ -137,9 +158,11 @@ internal object MiAutoBridge {
             var flags = Wire.CAP_RETURN_TO_CAR
             if (openHc) {
                 flags = flags or Wire.CAP_OPENHC_STATUS
-                if (audioToken != 0L && HyperCarRepo.supportsOpenHcAudio()) {
+                if (audioToken != 0L && HyperCarRepo.supportsReceiverAudio()) {
                     flags = flags or Wire.CAP_OPENHC_ASSISTANT_AUDIO or Wire.CAP_OPENHC_CALL_AUDIO
                 }
+            } else {
+                flags = flags or Wire.CAP_MIAUTO_STATE
             }
             sendRaw(Wire.ATTACH, Wire.VERSION, flags)
         }
@@ -176,6 +199,7 @@ internal object MiAutoBridge {
                 attached = true
                 night?.let { send(Wire.NIGHT, if (it) 1 else 0) }
                 audioTaken?.let { send(Wire.AUDIO_TAKE, if (it) 1 else 0) }
+                if (!openHc) assistantRouting(CarAudioCapture.capturesAssistant(packageName))
                 ready.complete(Unit)
                 return true
             }
@@ -212,6 +236,41 @@ internal object MiAutoBridge {
                 }
                 Wire.RECORDING -> recording = linked && msg.arg1 != 0
                 Wire.LINK -> updateCarLink(msg.arg1 != 0)
+                Wire.MIAUTO_PHONE_STATE -> if (!openHc && linkedToPhone) {
+                    val previous = miAutoPhoneFlags
+                    miAutoPhoneFlags = msg.arg1
+                    val callCode = msg.data.getInt("modemCall")
+                    val fallback = Iap2CallState.entries.firstOrNull { it.wireValue == callCode }
+                        ?.takeUnless { it == Iap2CallState.DISCONNECTED }
+                        ?: Iap2CallState.ACTIVE.takeIf { msg.arg1 and Wire.MIAUTO_VOIP_CALL != 0 }
+                    miAutoReportedCall = miAutoReportedCall?.takeIf { it.state == fallback }
+                        ?: fallback?.let { Iap2CallReport(it, id = MiAutoSource.ID) }
+                    if (previous != msg.arg1) {
+                        val assistant = msg.arg1 and Wire.MIAUTO_ASSISTANT_ACTIVE != 0
+                        if (assistant && audioTaken != true &&
+                            previous?.and(Wire.MIAUTO_ASSISTANT_ACTIVE) != Wire.MIAUTO_ASSISTANT_ACTIVE) {
+                            HyperCarRepo.requestPlaybackAudio(engine)
+                        }
+                        HyperCarRepo.log("MIAUTO-STATE: assistant=$assistant phoneMic=${msg.arg1 and Wire.MIAUTO_PHONE_MIC_IN_USE != 0}" +
+                            " recorder=${msg.arg1 and (Wire.MIAUTO_RECORDING_ASSISTANT or Wire.MIAUTO_RECORDING_CALL)}")
+                    }
+                }
+                Wire.MIAUTO_AUDIO_FOCUS -> if (!openHc && linkedToPhone) {
+                    val focus = (Wire.MIAUTO_AUDIO_MEDIA..Wire.MIAUTO_AUDIO_RING).mapNotNull { lane ->
+                        val key = lane.toString()
+                        if (msg.data.containsKey(key)) lane to msg.data.getInt(key) else null
+                    }.toMap()
+                    if (focus != miAutoFocus) {
+                        val assistantLane = Wire.MIAUTO_AUDIO_ASSISTANT
+                        if (focus[assistantLane] == android.media.AudioManager.AUDIOFOCUS_GAIN &&
+                            miAutoFocus[assistantLane] != android.media.AudioManager.AUDIOFOCUS_GAIN &&
+                            audioTaken != true && miAutoPhoneFlags?.and(Wire.MIAUTO_ASSISTANT_ACTIVE) != Wire.MIAUTO_ASSISTANT_ACTIVE) {
+                            HyperCarRepo.requestPlaybackAudio(engine)
+                        }
+                        miAutoFocus = focus
+                        HyperCarRepo.log("MIAUTO-AUDIO: phone focus by lane=$focus")
+                    }
+                }
                 Wire.OPENHC_STATUS -> if (openHc) {
                     openHcKeysReady = msg.arg1 and Wire.OPENHC_KEYS_READY != 0
                     val assistant = linkedToPhone && msg.arg1 and Wire.OPENHC_ASSISTANT_ACTIVE != 0
@@ -264,6 +323,10 @@ internal object MiAutoBridge {
             send(Wire.AUDIO_TAKE, if (value) 1 else 0)
         }
 
+        fun assistantRouting(enabled: Boolean) {
+            if (!openHc) send(Wire.MIAUTO_ASSISTANT_ROUTE, if (enabled) 1 else 0)
+        }
+
         @Synchronized fun startVoice(retry: Boolean = false): Boolean {
             if (retry || !micStarted) micStarted = key(0xcf)
             return micStarted
@@ -272,13 +335,15 @@ internal object MiAutoBridge {
         @Synchronized fun microphone(data: ByteArray, rate: Int, end: Boolean) {
             if (!connected) return
             if (end) {
-                if (micStarted) send(Wire.KEY, 0x100cf)
+                if (micStarted && miAutoPhoneFlags?.and(Wire.MIAUTO_RECORDING_CALL) != Wire.MIAUTO_RECORDING_CALL) {
+                    send(Wire.KEY, 0x100cf)
+                }
                 micStarted = false
                 sendRaw(Wire.MICROPHONE, rate, 1)
                 return
             }
             if (data.size !in 2..Wire.MAX_PCM || data.size % 2 != 0 || rate !in 8000..48000) return
-            if (!openHc && !startVoice()) return
+            if (!openHc && miAutoPhoneFlags == null && !startVoice()) return
             if (recording && !callAudioActive) sendMicrophone(data, rate)
         }
 
@@ -292,6 +357,9 @@ internal object MiAutoBridge {
         @Synchronized private fun updateCarLink(connected: Boolean) {
             linked = connected
             if (!connected) {
+                miAutoPhoneFlags = null
+                miAutoReportedCall = null
+                miAutoFocus = emptyMap()
                 openHcAssistantActive = false
                 stopAssistantAudio()
                 stopCallAudio()
@@ -305,20 +373,20 @@ internal object MiAutoBridge {
             }
         }
 
-        @Synchronized private fun receiveAssistantAudio(pcm: ByteArray, rate: Int, channels: Int) {
-            if (!linkedToPhone) return
+        @Synchronized internal fun receiveAssistantAudio(pcm: ByteArray, rate: Int, channels: Int) {
+            if (!linkedToPhone || audioToken == 0L) return
             val format = rate to channels
-            RustCoreBridge.nativePushOpenHcAssistantAudio(audioToken, pcm, rate, channels, assistantFormat != format)
+            RustCoreBridge.nativePushBridgeAssistantAudio(audioToken, pcm, rate, channels, assistantFormat != format)
             assistantFormat = format
             main.removeCallbacks(assistantStop)
             main.postDelayed(assistantStop, 350L)
         }
 
-        @Synchronized private fun stopAssistantAudio() {
+        @Synchronized internal fun stopAssistantAudio() {
             main.removeCallbacks(assistantStop)
             if (assistantFormat == null) return
             assistantFormat = null
-            RustCoreBridge.nativeStopOpenHcAssistantAudio(audioToken)
+            RustCoreBridge.nativeStopBridgeAssistantAudio(audioToken)
         }
 
         @Synchronized private fun receiveCallAudio(pcm: ByteArray, rate: Int, channels: Int, now: Long) {
@@ -405,13 +473,19 @@ internal object MiAutoBridge {
                 durationMs = data.getLong("duration").coerceAtLeast(0L), elapsedMs = elapsed,
                 status = if (playing) 1 else 2, appBundleId = packageName,
                 artwork = data.getByteArray("artwork")?.takeIf { it.size in 1..Wire.MAX_ARTWORK },
+                details = MediaPlaybackDetails(
+                    composer = data.getString("composer").orEmpty().take(192),
+                    liked = data.getBoolean("favorite").takeIf { data.containsKey("favorite") },
+                ),
                 positionAnchor = if (openHc) null else
                     MediaPlaybackPositionAnchor(elapsed, System.nanoTime() / 1_000_000L, if (playing) 1f else 0f))
         }
     }
 
     internal fun navigationCue(data: Bundle, generation: Long): NavigationCue {
-        val instruction = data.getString("instruction").orEmpty().replace('\u0000', ' ').take(128)
+        val primary = data.getString("instruction").orEmpty().replace('\u0000', ' ').trim()
+        val detail = data.getString("detail").orEmpty().replace('\u0000', ' ').trim()
+        val instruction = listOf(primary, detail).filter(String::isNotBlank).distinct().joinToString(" · ").take(128)
         val road = data.getString("road").orEmpty().replace('\u0000', ' ').take(128)
         val distance = data.getString("distance")?.trim()?.toDoubleOrNull()
         val scale = when (data.getString("unit")?.trim()?.lowercase()) {
@@ -422,7 +496,7 @@ internal object MiAutoBridge {
         }
         val meters = if (distance != null && scale != null) (distance * scale)
             .takeIf { it.isFinite() && it in 0.0..1_000_000.0 }?.roundToLong() else null
-        val parsed = AmapNotificationParser.parse(listOf("前方${meters ?: 0}米后$instruction"), ongoing = true)
+        val parsed = AmapNotificationParser.parse(listOf("前方${meters ?: 0}米后${primary.ifBlank { detail }}"), ongoing = true)
         return NavigationCue(instruction, parsed?.maneuver, meters,
             nextRoad = road, sourceName = "MiAuto", routeGeneration = generation)
     }

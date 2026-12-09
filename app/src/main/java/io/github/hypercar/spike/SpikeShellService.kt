@@ -313,13 +313,20 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     @Synchronized override fun startTimedAppAudioCapture(
         owner: IBinder, uid: Int, splitNavigation: Boolean,
+    ): Array<android.os.ParcelFileDescriptor>? = startTimedAppCapture(owner, uid, splitNavigation, splitAssistant = false)
+
+    @Synchronized override fun startMiAutoAudioCapture(owner: IBinder, uid: Int): Array<android.os.ParcelFileDescriptor>? =
+        startTimedAppCapture(owner, uid, splitNavigation = true, splitAssistant = true)
+
+    private fun startTimedAppCapture(
+        owner: IBinder, uid: Int, splitNavigation: Boolean, splitAssistant: Boolean,
     ): Array<android.os.ParcelFileDescriptor>? {
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
             playbackAudio.stop()
             splitCaptureRequested = true
             appContext?.let { splitPlaybackAudio.start(it, owner, uid, timedMedia = true,
-                appOnly = true, splitNavigation = splitNavigation) }
+                appOnly = true, splitNavigation = splitNavigation, splitAssistant = splitAssistant) }
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 

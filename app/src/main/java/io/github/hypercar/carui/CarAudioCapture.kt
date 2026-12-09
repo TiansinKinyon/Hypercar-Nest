@@ -8,6 +8,8 @@ import android.media.AudioManager
 import android.telephony.TelephonyManager
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.MiAutoBridge
+import io.github.hypercar.session.MiAutoSource
 import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission
 import io.github.hypercar.spike.SpikeShell
 import java.io.DataInputStream
@@ -49,6 +51,7 @@ object CarAudioCapture {
     ) {
         val live = AtomicBoolean(true)
         var navigation: NavigationPcmGate? = null
+        var assistant: NavigationPcmGate? = null
         var mediaFrames = 0
         var mediaHadSignal = false
         var callMonitor: Job? = null
@@ -60,6 +63,8 @@ object CarAudioCapture {
     private val recovery = CarAudioCaptureRecovery()
     private val captureMonitor = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var navigationCapturePath = 0
+    @Volatile private var assistantPackage: String? = null
+    internal fun capturesAssistant(packageName: String): Boolean = assistantPackage == packageName
 
     /** 0 while unavailable, 1 for a system mix, 2 for an active map-UID capture. */
     internal fun navigationCapturePath(): Int = navigationCapturePath
@@ -80,6 +85,7 @@ object CarAudioCapture {
                 navigation.reset()
                 RustCoreBridge.nativeResetNavigationAudio()
             }
+            it.assistant?.reset()
             startCallMonitorLocked(it)
             if (appPackage == null) MusicBridge.onCarAudioReady()
             return
@@ -100,7 +106,14 @@ object CarAudioCapture {
         var inputs = if (appPackage != null) {
             val appUid = runCatching { context.packageManager.getApplicationInfo(appPackage, 0).uid }.getOrNull()
             appUid?.let {
-                val lanes = if (preferSplit) runCatching {
+                val assistantLanes = if (preferSplit && MiAutoSource.ownsPackage(appPackage) &&
+                    HyperCarRepo.supportsReceiverAudio()) runCatching {
+                    SpikeShell.startMiAutoAudioCapture(owner, it)
+                }.getOrNull()?.takeIf { descriptors ->
+                    if (descriptors.size != 3) descriptors.forEach { fd -> runCatching { fd.close() } }
+                    descriptors.size == 3
+                } else null
+                val lanes = assistantLanes ?: if (preferSplit) runCatching {
                     SpikeShell.startTimedAppAudioCapture(owner, it, splitNavigation = true)
                 }.getOrNull()?.takeIf { descriptors ->
                     if (descriptors.size != 2) descriptors.forEach { fd -> runCatching { fd.close() } }
@@ -115,7 +128,7 @@ object CarAudioCapture {
             timed = capture != null
             capture ?: SpikeShell.startSplitAudioCapture(owner, uid)
         }.onFailure { HyperCarRepo.log("CARUI-AUDIO: UID split unavailable: ${it.message}") }.getOrNull() else null
-        if (inputs != null && inputs.size == 2) split = true
+        if (inputs != null && inputs.size in 2..3) split = true
         else if (appPackage == null) {
             inputs?.forEach { runCatching { it.close() } }
             // No partial UID policy may coexist with the legacy all-playback sink.
@@ -148,13 +161,23 @@ object CarAudioCapture {
             }
         }) else null
         pump = current
+        if (inputs.size == 3 && appPackage != null) {
+            current.assistant = NavigationPcmGate(object : NavigationPcmGate.Sink {
+                override fun start() = Unit
+                override fun pcm(samples: ShortArray) { MiAutoBridge.capturedAssistantPcm(appPackage, samples) }
+                override fun stop() { MiAutoBridge.capturedAssistantEnded(appPackage) }
+            })
+            assistantPackage = appPackage
+            MiAutoBridge.assistantRoutingChanged(appPackage, true)
+        }
         navigationCapturePath = if (split) 2 else 1
         inputs.forEachIndexed { lane, descriptor ->
-            Thread({ read(current, lane, descriptor) }, if (lane == 1) "hypercar-navigation-pcm" else "hypercar-media-pcm")
+            val label = when (lane) { 1 -> "navigation"; 2 -> "assistant"; else -> "media" }
+            Thread({ read(current, lane, descriptor) }, "hypercar-$label-pcm")
                 .apply { isDaemon = true; start() }
         }
         startCallMonitorLocked(current)
-        HyperCarRepo.log(if (appPackage != null) "CARUI-AUDIO: capture package=$appPackage separateNavigation=$split"
+        HyperCarRepo.log(if (appPackage != null) "CARUI-AUDIO: capture package=$appPackage separateNavigation=$split separateAssistant=${current.assistant != null}"
             else if (split) "CARUI-AUDIO: split active media=exclude-map-uid navigation=map-uid; PCM48k stereo, disjoint policy sinks"
             else "CARUI-AUDIO: legacy system mix active PCM48k stereo; navigation included once in MEDIA")
         if (appPackage == null) MusicBridge.onCarAudioReady()
@@ -278,6 +301,7 @@ object CarAudioCapture {
                         if (pump !== current || !current.live.get()) return
                         if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2)
                         else if (lane == 1) current.navigation?.accept(pcm, SystemClock.elapsedRealtime())
+                        else if (lane == 2) current.assistant?.accept(pcm, SystemClock.elapsedRealtime())
                         else {
                             current.mediaFrames = (current.mediaFrames + pcm.size / 2).coerceAtMost(48_000)
                             current.mediaHadSignal = current.mediaHadSignal || hasSignal
@@ -310,6 +334,13 @@ object CarAudioCapture {
     }
 
     private fun retireLocked(current: Pump) {
+        current.assistant?.let { assistant ->
+            assistant.close()
+            if (assistantPackage == current.appPackage) {
+                assistantPackage = null
+                current.appPackage?.let { MiAutoBridge.assistantRoutingChanged(it, false) }
+            }
+        }
         current.navigation?.let {
             it.close()
             RustCoreBridge.nativeResetNavigationAudio()

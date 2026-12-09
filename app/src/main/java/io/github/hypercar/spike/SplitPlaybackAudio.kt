@@ -15,8 +15,8 @@ import java.util.concurrent.atomic.AtomicLongArray
 internal class SplitPlaybackAudio {
     private class Session(val cleanup: PlaybackCaptureCleanup, val uid: Int, val owner: IBinder) {
         val live = AtomicBoolean(true)
-        val bytes = AtomicLongArray(2)
-        val nonzero = AtomicLongArray(2)
+        val bytes = AtomicLongArray(3)
+        val nonzero = AtomicLongArray(3)
         var media: PlaybackMediaRecorder? = null
     }
     private var session: Session? = null
@@ -26,14 +26,15 @@ internal class SplitPlaybackAudio {
     @Synchronized
     fun start(
         context: Context, owner: IBinder, navigationUid: Int, timedMedia: Boolean = false,
-        appOnly: Boolean = false, splitNavigation: Boolean = true,
+        appOnly: Boolean = false, splitNavigation: Boolean = true, splitAssistant: Boolean = false,
     ): Array<ParcelFileDescriptor>? {
         stop()
         val cleanup = PlaybackCaptureCleanup()
         val current = Session(cleanup, navigationUid, owner)
         return try {
             val rules = if (appOnly) playbackAppRules(navigationUid,
-                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, splitNavigation) else playbackUidRules(navigationUid)
+                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, splitNavigation,
+                AudioAttributes.USAGE_ASSISTANT.takeIf { splitAssistant }) else playbackUidRules(navigationUid)
             val mediaRule = rules.first()
             val policy = PolicyInputFactory(context)
             val mediaInput = policy.open(mediaRule)
@@ -108,6 +109,11 @@ internal class SplitPlaybackAudio {
                     val attributes = AudioAttributes.Builder().setUsage(usage).build()
                     val method = if (rule.excludeUsage) "excludeMixRule" else "addMixRule"
                     ruleBuilderClass.getMethod(method, Int::class.javaPrimitiveType, Any::class.java)
+                        .invoke(rb, matchUsage, attributes)
+                }
+                for (usage in rule.extraExcludedUsages) {
+                    val attributes = AudioAttributes.Builder().setUsage(usage).build()
+                    ruleBuilderClass.getMethod("excludeMixRule", Int::class.javaPrimitiveType, Any::class.java)
                         .invoke(rb, matchUsage, attributes)
                 }
                 val mb = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(rb))
