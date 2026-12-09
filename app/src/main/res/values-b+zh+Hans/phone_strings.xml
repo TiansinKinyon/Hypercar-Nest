@@ -439,6 +439,11 @@
     <string name="phone_install_openhc">请先在运行 HyperCar 的设备上安装 OpenHC</string>
     <string name="phone_select_openhc">选择 OpenHC</string>
     <string name="phone_openhc_selected">已选择 OpenHC</string>
+    <string name="phone_video_quality">清晰度</string>
+    <string name="phone_video_quality_standard">标准</string>
+    <string name="phone_video_quality_high">高</string>
+    <string name="phone_video_quality_highest">最高</string>
+    <string name="phone_video_quality_hint">下次连接 CarPlay 时应用于 HyperCar 编码的画面。标准使用自动码率，高和最高的目标码率分别为 12 和 15 Mbps。</string>
     <string name="phone_projection_choice_source">CarLink / HiCar</string>
     <string name="phone_projection_source_details">连接后在 CarPlay 画面选择 CarLink 或 HiCar。CarLink 使用 MiAuto，HiCar 使用 OpenHC。</string>
     <string name="phone_install_phone_projection_receiver">请先在运行 HyperCar 的设备上安装 MiAuto 或 OpenHC</string>

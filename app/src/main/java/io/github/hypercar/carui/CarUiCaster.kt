@@ -22,6 +22,7 @@ import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.VideoEncodingSelection
 import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.VideoQuality
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeDisplay
@@ -67,6 +68,7 @@ object CarUiCaster {
 
     private var caster: SpikeCaster? = null
     private var encoderTargetFps = 0
+    private var encoderTargetQuality = VideoQuality.STANDARD
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var appComponent: ComponentName? = null
@@ -620,9 +622,12 @@ object CarUiCaster {
     ): String {
         val desiredCodec = SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
-        val requested = SettingsStore.encodingPlan
+        val requested = SettingsStore.encodingPlan.copy(
+            quality = if (isYadeaSource) VideoQuality.STANDARD else SettingsStore.videoQuality,
+        )
         val limited = SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
+                encoderTargetQuality != requested.quality ||
                 caster?.receiverRateLimited != limited || appComponent != component)) {
             HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target_fps=${requested.fps}")
             // The encoder changes, but playback capture and its mix fallback still belong to this session.
@@ -651,7 +656,11 @@ object CarUiCaster {
         var lastError: Exception? = null
         var encoder = ""
         var realtimeGuaranteed = false
-        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
+        val attempts = requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)
+        val bitrateFallbacks = if (requested.quality == VideoQuality.STANDARD) attempts else attempts.flatMap { attempt ->
+            listOf(attempt, attempt.copy(plan = attempt.plan.copy(quality = VideoQuality.STANDARD)))
+        }
+        for ((candidate, codec, mode, support) in bitrateFallbacks) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
@@ -668,6 +677,7 @@ object CarUiCaster {
             caster = next
             realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
             encoderTargetFps = requested.fps
+            encoderTargetQuality = requested.quality
             plan = candidate
             width = candidate.width
             height = candidate.height

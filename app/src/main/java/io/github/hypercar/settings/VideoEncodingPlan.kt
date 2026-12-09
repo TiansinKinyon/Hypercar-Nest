@@ -4,6 +4,16 @@ import kotlin.math.roundToInt
 
 enum class VideoEncoderMode { PLATFORM, HARDWARE_ONLY, SOFTWARE_ONLY }
 
+enum class VideoQuality(val key: String, val targetBitrate: Int?) {
+    STANDARD("standard", null),
+    HIGH("high", 12_000_000),
+    HIGHEST("highest", 15_000_000);
+
+    companion object {
+        fun parse(key: String?): VideoQuality = entries.firstOrNull { it.key == key } ?: STANDARD
+    }
+}
+
 internal enum class HardwareVideoSupport {
     UNSUPPORTED, UNGUARANTEED, UNKNOWN, GUARANTEED;
 
@@ -31,8 +41,10 @@ internal fun carWithProvisionalSourceMaxEdge(supportFor: (VideoEncodingPlan) -> 
 }
 
 /** Encode the receiver viewport at native size, aligned for H.264 4:2:0. */
-data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val densityDpi: Int) {
-    val bitrate: Int get() = (width.toLong() * height * fps / 5).coerceIn(2_000_000L, 8_000_000L).toInt()
+data class VideoEncodingPlan(val width: Int, val height: Int, val fps: Int, val densityDpi: Int,
+                             val quality: VideoQuality = VideoQuality.STANDARD) {
+    val bitrate: Int get() = quality.targetBitrate ?:
+        (width.toLong() * height * fps / 5).coerceIn(2_000_000L, 8_000_000L).toInt()
 
     fun withReceiverMaxFps(limit: Int?): VideoEncodingPlan =
         if (limit != null && limit in 1 until fps) copy(fps = limit) else this

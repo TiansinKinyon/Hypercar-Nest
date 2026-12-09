@@ -400,6 +400,10 @@ object SettingsStore {
         get() = p().getInt(KEY_FPS, 60)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
+    var videoQuality: VideoQuality
+        get() = VideoQuality.parse(p().getString("video_quality", null))
+        set(value) = p().edit().putString("video_quality", value.key).apply()
+
     internal var projectionTarget: ProjectionTarget
         get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
         set(value) = p().edit().putString("projection_target", value.key).apply()

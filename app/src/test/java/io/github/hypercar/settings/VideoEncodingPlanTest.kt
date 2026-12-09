@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoEncodingPlanTest {
+    @Test fun clarityChangesOnlyTheTargetBitrate() {
+        val plan = VideoEncodingPlan.fit(1920, 1080, 60)
+        assertEquals(VideoQuality.STANDARD, VideoQuality.parse("unknown"))
+        assertEquals(8_000_000, plan.bitrate)
+        assertEquals(12_000_000, plan.copy(quality = VideoQuality.HIGH).bitrate)
+        assertEquals(15_000_000, plan.copy(quality = VideoQuality.HIGHEST).bitrate)
+        assertEquals(plan.encoderCandidates(), plan.copy(quality = VideoQuality.HIGH).encoderCandidates()
+            .map { it.copy(quality = VideoQuality.STANDARD) })
+    }
+
     @Test fun provisionalCarWithAllowsSixtyOnlyForAPairThatGuaranteesIt() {
         assertEquals(null, carWithProvisionalSourceMaxEdge { HardwareVideoSupport.GUARANTEED })
         assertEquals(1920, carWithProvisionalSourceMaxEdge { HardwareVideoSupport.UNKNOWN })

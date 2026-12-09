@@ -98,6 +98,7 @@ import io.github.hypercar.headunit.profileLanguage
 import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
+import io.github.hypercar.settings.VideoQuality
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.shizuku.ShizukuState
@@ -1240,6 +1241,7 @@ private fun ResolutionSection() {
     var heightText by rememberSaveable { mutableStateOf(SettingsStore.videoHeight.toString()) }
     var fps by rememberSaveable { mutableStateOf(SettingsStore.videoFps) }
     var videoCodec by rememberSaveable { mutableStateOf(SettingsStore.videoCodec) }
+    var quality by rememberSaveable { mutableStateOf(SettingsStore.videoQuality.key) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = stringResource(R.string.phone_resolution_and_frame_rate))
         GlassPanel(
@@ -1295,6 +1297,20 @@ private fun ResolutionSection() {
                 fps = selected
                 SettingsStore.videoFps = selected
             }
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(stringResource(R.string.phone_video_quality), style = MaterialTheme.typography.labelMedium)
+            AdaptiveChoiceGroup(
+                options = listOf(
+                    VideoQuality.STANDARD.key to stringResource(R.string.phone_video_quality_standard),
+                    VideoQuality.HIGH.key to stringResource(R.string.phone_video_quality_high),
+                    VideoQuality.HIGHEST.key to stringResource(R.string.phone_video_quality_highest),
+                ),
+                selected = quality,
+                onSelect = { quality = it; SettingsStore.videoQuality = VideoQuality.parse(it) },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
+            Text(stringResource(R.string.phone_video_quality_hint),
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             Spacer(modifier = Modifier.height(12.dp))
             Text(stringResource(R.string.phone_video_codec_next_connection), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             AdaptiveChoiceGroup(
