@@ -4217,8 +4217,14 @@ object HyperCarRepo {
                             securityType = selected.wifiSecurityType, channel = selected.wifiChannel, bssid = hotspot.bssid,
                         )
                     }
+                    val hasMatchingRetry = matchingLostHotspotRetry(lostHotspotRetry, wifiLoss.credentials) != null
+                    var replacement = if (hasMatchingRetry) {
+                        waitForReplacement(wifiLoss.observedAt + 2_500L)
+                    } else {
+                        null
+                    }
+                    // Resolve the retry after resuming so it is not spilled across the wait.
                     val retry = matchingLostHotspotRetry(lostHotspotRetry, wifiLoss.credentials)
-                    var replacement = retry?.let { waitForReplacement(wifiLoss.observedAt + 2_500L) }
                     if (replacement == null && retry != null && endpoints.canRetryLostHotspot() &&
                         connectionAttemptId == diagnosticId && pairingCarSelection == projectionTargetEpoch.captureCarSelection()) {
                         retriedLostHotspot = true
