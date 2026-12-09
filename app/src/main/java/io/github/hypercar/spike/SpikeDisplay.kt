@@ -17,25 +17,28 @@ object SpikeDisplay {
         return amStart(command).detail
     }
 
-    internal fun launcherCommand(displayId: Int, component: String): String =
+    internal fun launcherCommand(displayId: Int, component: String, freeform: Boolean = false): String =
         "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
-            "-n ${shellQuote(component)} --display $displayId"
+            "-n ${shellQuote(component)} --display $displayId" + if (freeform) " --windowingMode 5" else ""
 
     internal suspend fun amStartLauncherOnDisplay(
-        displayId: Int, component: String, fullscreen: Boolean = false,
+        displayId: Int, component: String, freeform: Boolean = false, canStart: () -> Boolean = { true },
+        fullscreen: Boolean = false,
     ): LaunchResult {
+        require(!freeform || !fullscreen)
         val options = if (fullscreen) " --windowingMode 1" else ""
-        return amStart(launcherCommand(displayId, component) + options)
+        return amStart(launcherCommand(displayId, component, freeform) + options, canStart)
     }
 
-    private suspend fun amStart(command: String): LaunchResult {
+    private suspend fun amStart(command: String, canStart: () -> Boolean = { true }): LaunchResult {
         if (!ShizukuTools.isReady) return LaunchResult(false, "Shizuku 未就绪——跳过 shell 启动")
         var last = ""
         // HyperOS 上第一条 shell 命令偶尔被 Shizuku 以 "s0 was cancelled" 取消（服务刚唤醒），
         // 重试一次基本必成；不要因为一次抖动就判 D2 启动失败。
         repeat(2) { attempt ->
+            if (!canStart()) return LaunchResult(false, "display launch retired")
             val r = runCatching {
-                ShizukuTools.exec(command, 12_000)
+                ShizukuTools.exec(command, 12_000, canStart)
             }
             if (r.isSuccess) {
                 val out = r.getOrThrow()

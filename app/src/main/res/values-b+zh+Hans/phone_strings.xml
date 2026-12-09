@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="phone_brand_logo">"%1$s 品牌标识"</string>
+    <string name="phone_video_projection_failed">无法合成车机安全区画面。可切换到自绘 UI，或调低视频帧率后重连。</string>
     <string name="phone_seconds_ago">"%1$ds前"</string>
     <string name="phone_no_data">"暂无"</string>
     <string name="phone_unknown">"未知"</string>
@@ -182,7 +183,8 @@
     <string name="phone_local_fallback">"本地回退"</string>
     <string name="phone_issue_separator">"；"</string>
     <string name="phone_first_setup_title">"首次使用 · 完成以下设置后才能连接"</string>
-    <string name="phone_turn_on_bluetooth_wi_fi">"开启蓝牙 / Wi-Fi"</string>
+    <string name="phone_open_bluetooth_settings">"打开蓝牙设置"</string>
+    <string name="phone_open_wifi_settings">"打开 Wi-Fi 设置"</string>
     <string name="phone_awaiting_assessment">"待评估"</string>
     <string name="phone_phone_streaming_capability">"手机推流能力  %1$s"</string>
     <string name="phone_max_fps">"最高 %1$s fps"</string>

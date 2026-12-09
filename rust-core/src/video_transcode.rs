@@ -1,7 +1,7 @@
 //! Source-scoped CarWith hardware scaling and encoding. Transport stays in ScreenSender.
 use crate::carlife::CarWithSourceBudget;
 use crate::video_format::{FrameOrigin, VideoCodec};
-use crate::display_layout::{OutbackProjection, Rect};
+use crate::display_layout::{ViewportProjection, Rect};
 use std::collections::VecDeque;
 use std::io;
 
@@ -32,8 +32,12 @@ pub struct Router {
     pub(crate) source_max_edge: Option<u32>,
     source_budget: Option<CarWithSourceBudget>,
     lacks_hardware_codec: bool,
-    outback_projection: Option<OutbackProjection>,
-    outback_content: Option<Rect>,
+    viewport_projection: Option<ViewportProjection>,
+    reduced_viewport: Option<ViewportProjection>,
+    viewport_retry_pending: bool,
+    viewport_hevc_attempt: bool,
+    viewport_use_avc: bool,
+    viewport_content: Option<Rect>,
     fit_oversize_display: bool,
     requested_fps: u32,
     display_max_fps: Option<u32>,
@@ -55,7 +59,9 @@ impl Router {
             enabled, factory, requested_fps: fps, waiting: true,
             source_max_edge: None, source_budget: None, source_fps: None,
             display_max_fps: None,
-            outback_projection: None, outback_content: None, fit_oversize_display: false,
+            viewport_projection: None, reduced_viewport: None, viewport_retry_pending: false,
+            viewport_hevc_attempt: false, viewport_use_avc: false,
+            viewport_content: None, fit_oversize_display: false,
             input_codec: None, output_size: None, target: None,
             vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), origins: VecDeque::new(),
             active: None, failed: false, lacks_hardware_codec: false,
@@ -80,6 +86,9 @@ impl Router {
     }
     fn reset_route(&mut self) {
         self.pause();
+        self.reduced_viewport = None;
+        self.viewport_retry_pending = false;
+        self.viewport_use_avc = false;
         self.lacks_hardware_codec = false;
         self.failed = false;
         self.hevc_fallback = HevcFallback::Unavailable;
@@ -119,15 +128,23 @@ impl Router {
         self.source_budget.map_or(self.source_max_edge.is_some(), |budget| budget.limited)
     }
 
-    pub(crate) fn set_outback_projection(&mut self, projection: Option<OutbackProjection>) -> bool {
-        if self.outback_projection == projection { return false; }
-        self.outback_projection = projection;
+    pub(crate) fn set_viewport_projection(&mut self, projection: Option<ViewportProjection>) -> bool {
+        if self.viewport_projection == projection { return false; }
+        self.viewport_projection = projection;
         self.reset();
         true
     }
 
-    pub(crate) fn outback_content(&self) -> Option<(OutbackProjection, Rect)> {
-        self.outback_projection.zip(self.outback_content)
+    pub(crate) fn viewport_content(&self) -> Option<(ViewportProjection, Rect)> {
+        self.viewport_projection.zip(self.viewport_content)
+    }
+
+    pub(crate) fn viewport_failed(&self) -> bool {
+        self.failed && self.viewport_projection.is_some()
+    }
+
+    pub(crate) fn take_viewport_retry(&mut self) -> bool {
+        std::mem::take(&mut self.viewport_retry_pending)
     }
 
     fn target_fps(&self) -> u32 {
@@ -146,7 +163,7 @@ impl Router {
         self.has_rate_ceiling() && self.source_fps.map_or(self.display_max_fps.is_some(), |source| source > target_fps)
     }
     fn output_canvas(&self, source: (u32,u32)) -> (u32,u32) {
-        if let Some(projection) = self.outback_projection { return projection.canvas; }
+        if let Some(projection) = self.reduced_viewport.or(self.viewport_projection) { return projection.canvas; }
         if let Some(budget) = self.source_budget.filter(|budget| budget.limited) {
             // Reuse the tested size when the source falls back to a different aspect.
             return self.target.filter(|&target| needs_stretch(source, target) &&
@@ -170,7 +187,7 @@ impl Router {
         }
         data
     }
-    pub fn pause(&mut self) {self.active=None;self.output_size=None;self.outback_content=None;self.waiting=true;self.submitted=0;self.produced=0;}
+    pub fn pause(&mut self) {self.active=None;self.output_size=None;self.viewport_content=None;self.viewport_hevc_attempt=false;self.waiting=true;self.submitted=0;self.produced=0;}
     pub fn discard_backlog(&mut self) {
         self.pause();
         self.vps.clear();
@@ -189,9 +206,27 @@ impl Router {
             return true;
         }
         self.lacks_hardware_codec = self.active.as_ref().is_some_and(|codec| codec.lacks_hardware_codec());
+        let viewport_hevc_attempt = self.viewport_hevc_attempt;
         self.pause();
+        if viewport_hevc_attempt {
+            self.viewport_use_avc = true;
+            self.viewport_retry_pending = true;
+            crate::emit_log(&format!("CARWITH-TRANSCODE: viewport HEVC failed: {error}; retry H.264 at next source IDR"));
+            return true;
+        }
+        if self.reduced_viewport.is_none() {
+            if let Some(reduced) = self.viewport_projection.and_then(ViewportProjection::smaller) {
+                self.reduced_viewport = Some(reduced);
+                self.viewport_use_avc = false;
+                self.viewport_retry_pending = true;
+                crate::emit_log(&format!("CARWITH-TRANSCODE: viewport at original size failed: {error}; retry {}x{} at next source IDR", reduced.canvas.0, reduced.canvas.1));
+                return true;
+            }
+        }
         self.failed = true;
-        let fallback = if self.needs_rate_conversion() {
+        let fallback = if self.viewport_failed() {
+            "viewport composition unavailable; withholding uncomposed video"
+        } else if self.needs_rate_conversion() {
             self.rate_recovery_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
             "source frame rate unconfirmed or exceeds maxFPS; withholding video"
         }
@@ -239,7 +274,7 @@ impl Router {
     pub fn input(&mut self, hevc_allowed:bool, pts:u64,data:Vec<u8>,codec:VideoCodec,origin:FrameOrigin)->Vec<Unit> {
         let pts = if pts == 0 { crate::timing::monotonic_nanos() / 1_000 } else { pts };
         // Keep an unsupported HEVC source tagged for ScreenSender's explicit session rejection.
-        if !self.enabled || (self.outback_projection.is_none() && !hevc_allowed &&
+        if !self.enabled || (self.viewport_projection.is_none() && !hevc_allowed &&
             (codec == VideoCodec::Hevc || (self.target.is_none() && self.display_max_fps.is_none()))) {
             if self.input_codec.is_some() { self.reset(); }
             return vec![Unit { pts, data, codec, origin, transcoded: false }];
@@ -284,10 +319,12 @@ impl Router {
                 };
                 if let Some(source) = source {
                     let target = self.output_canvas(source);
-                    let keep_avc = self.is_source_limited() && self.outback_projection.is_none() &&
+                    let keep_avc = self.is_source_limited() && self.viewport_projection.is_none() &&
                         codec == VideoCodec::H264;
-                    let mut output = if hevc_allowed && !keep_avc { VideoCodec::Hevc } else { VideoCodec::H264 };
-                    let content = self.outback_projection.map(|projection| projection.content(source));
+                    let mut output = if hevc_allowed && !keep_avc && !self.viewport_use_avc {
+                        VideoCodec::Hevc
+                    } else { VideoCodec::H264 };
+                    let content = self.reduced_viewport.or(self.viewport_projection).map(|projection| projection.content(source));
                     let inset = content.is_some_and(|rect| rect.x != 0 || rect.y != 0 || (rect.w as u32, rect.h as u32) != target);
                     if codec != output || source != target || inset || self.needs_rate_conversion() {
                         if keep_avc && hevc_allowed {
@@ -296,6 +333,7 @@ impl Router {
                         } else {
                             self.hevc_fallback = HevcFallback::Unavailable;
                         }
+                        self.viewport_hevc_attempt = self.viewport_projection.is_some() && output == VideoCodec::Hevc;
                         let opened = match (self.factory)(codec, output, source, target, target_fps, &configured, content) {
                             Err(error) if self.hevc_fallback == HevcFallback::AfterAvcStartupFailure => {
                                 // No packets reached the failed factory, so reuse this IDR.
@@ -309,22 +347,22 @@ impl Router {
                         match opened {
                             Ok(c) => {
                                 self.origins.clear(); self.active=Some(c); self.output_size=Some(target); self.submitted=0; self.produced=0;
-                                self.outback_content = content;
+                                self.viewport_content = content;
                                 self.progress=std::time::Instant::now();
                                 self.lacks_hardware_codec = false;
                                 self.rate_recovery_at = None;
-                                crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} -> {} {}x{} initializing target_fps={target_fps}",codec.as_str(),source.0,source.1,output.as_str(),target.0,target.1));
+                                crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} -> {} {}x{} initializing target_fps={target_fps} viewport={content:?}",codec.as_str(),source.0,source.1,output.as_str(),target.0,target.1));
                             },
                             Err(e) => { self.fail(e); }
                         }
                     } else {
-                        self.outback_content = content;
+                        self.viewport_content = content;
                         crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} passthrough receiver={:?} aspect difference within 3%", codec.as_str(), source.0, source.1, self.target));
                     }
                 } else { self.fail("invalid source SPS dimensions"); }
             }
         }
-        if self.outback_projection.is_some() && self.outback_content.is_none() { return vec![]; }
+        if self.viewport_projection.is_some() && self.viewport_content.is_none() { return vec![]; }
         if let Some(c)=self.active.as_mut() {
             // Codec-specific data was supplied at decoder configuration time.
             match c.queue(&data,pts) {Ok(())=>{
@@ -335,7 +373,7 @@ impl Router {
                 if self.produced>0 && self.last_input.elapsed()>=std::time::Duration::from_millis(500) {self.progress=std::time::Instant::now();}
                 self.waiting=false;self.submitted+=1;self.last_input=std::time::Instant::now();return self.poll();
             },Err(e)=>{
-                if self.fail(e) || self.outback_projection.is_some() { return vec![]; }
+                if self.fail(e) || self.viewport_projection.is_some() { return vec![]; }
             }}
         }
         // Dropping arbitrary P pictures would corrupt references. If the source declares
@@ -402,7 +440,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
     #[test]
     fn outback_encoder_gets_the_same_inset_as_touch_mapping() {
-        let projection = OutbackProjection { canvas: (1080, 1920), view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
+        let projection = ViewportProjection { canvas: (1080, 1920), view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
         let fit = projection.content((1920, 1080));
         let mut router = Router::new(true, 60, Box::new(move |_, output, source, target, _, _, rect| {
             assert_eq!(source, (1920, 1080));
@@ -410,13 +448,83 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             assert_eq!(rect, Some(fit));
             Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
         }));
-        router.set_outback_projection(Some(projection));
+        router.set_viewport_projection(Some(projection));
         let _ = router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
         assert_eq!(router.output_size(), Some(projection.canvas));
-        assert_eq!(router.outback_content(), Some((projection, fit)));
-        router.set_outback_projection(None);
-        assert_eq!(router.outback_content(), None);
+        assert_eq!(router.viewport_content(), Some((projection, fit)));
+        router.set_viewport_projection(None);
+        assert_eq!(router.viewport_content(), None);
     }
+    #[test]
+    fn viewport_codec_failure_retries_once_with_smaller_composed_canvas() {
+        for runtime_failure in [false, true] {
+            let projection = ViewportProjection { canvas: (1920, 960), view: Rect { x: 40, y: 32, w: 1840, h: 896 } };
+            let opens = Arc::new(AtomicUsize::new(0));
+            let count = opens.clone();
+            let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, _, _, rect| {
+                assert!(rect.is_some());
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                if first && !runtime_failure { return Err(io::Error::other("cannot open full canvas")); }
+                if !first {
+                    assert_eq!(target, (1440, 720));
+                    assert_eq!(rect.unwrap().y, 24);
+                }
+                Ok(Box::new(Fake { output, fail: first, pending: vec![] }))
+            }));
+            router.set_viewport_projection(Some(projection));
+            assert!(router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live).is_empty());
+            assert!(router.input(false, 2, avc(false), VideoCodec::H264, FrameOrigin::Live).is_empty());
+            let resumed = router.input(false, 3, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert!(resumed.first().is_some_and(|unit| unit.transcoded));
+            assert_eq!(router.output_size(), Some((1440, 720)));
+            assert_eq!(router.viewport_content().unwrap().1.y, 24);
+            assert_eq!(opens.load(Ordering::SeqCst), 2);
+        }
+    }
+    #[test]
+    fn unavailable_viewport_stops_retrying_and_withholds_uncomposed_frames() {
+        for hevc_allowed in [false, true] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let count = opens.clone();
+            let mut router = Router::new(true, 60, Box::new(move |_, _, _, _, _, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("no hardware encoder"))
+            }));
+            router.set_viewport_projection(Some(ViewportProjection {
+                canvas: (1920, 960), view: Rect { x: 40, y: 32, w: 1840, h: 896 },
+            }));
+            let budget = if hevc_allowed { 4 } else { 2 };
+            for pts in 1..=6 {
+                assert!(router.input(hevc_allowed, pts, avc(true), VideoCodec::H264, FrameOrigin::Live).is_empty());
+                assert_eq!(router.viewport_failed(), pts >= budget as u64);
+            }
+            assert_eq!(opens.load(Ordering::SeqCst), budget);
+        }
+    }
+
+    #[test]
+    fn viewport_can_fall_back_from_hevc_to_avc_at_the_same_size() {
+        for runtime_failure in [false, true] {
+            let attempts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let opened = attempts.clone();
+            let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, _, _, rect| {
+                assert!(rect.is_some());
+                opened.lock().push((output, target));
+                if output == VideoCodec::Hevc && !runtime_failure { return Err(io::Error::other("no HEVC encoder")); }
+                Ok(Box::new(Fake { output, fail: output == VideoCodec::Hevc, pending: vec![] }))
+            }));
+            let canvas = (1920, 960);
+            router.set_viewport_projection(Some(ViewportProjection {
+                canvas, view: Rect { x: 40, y: 32, w: 1840, h: 896 },
+            }));
+            assert!(router.input(true, 1, avc(true), VideoCodec::H264, FrameOrigin::Live).is_empty());
+            assert!(router.input(true, 2, avc(false), VideoCodec::H264, FrameOrigin::Live).is_empty());
+            let resumed = router.input(true, 3, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert!(resumed.first().is_some_and(|unit| unit.transcoded && unit.codec == VideoCodec::H264));
+            assert_eq!(*attempts.lock(), [(VideoCodec::Hevc, canvas), (VideoCodec::H264, canvas)]);
+        }
+    }
+
     const SPS:&[u8]=&[0x67,0x42,0xc0,0x28,0xda,0x01,0xe0,0x08,0x9f,0x97,1,1,1,2];
     const SPS_720: &[u8] = &[0x67,0x42,0x0,0x28,0xf4,0x3,0xc0,0x2d,0xc8];
     const SPS_744: &[u8] = &[0x67,0x42,0x0,0x28,0xf4,0x1,0x40,0xb,0xff,0x2a];

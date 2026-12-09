@@ -1120,7 +1120,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
 async fn write_touch_frames(
     stream: &mut TcpStream, state: &Shared, frames: Vec<Vec<u8>>, grant: Option<&crate::airplay::TouchGrant>,
 ) -> std::io::Result<bool> {
-    let (wire,epoch,system) = {
+    let (wire, epoch, system) = {
         let session = state.lock();
         if !session.started { return Ok(false); }
         let mut wire = Vec::new();
@@ -1129,21 +1129,27 @@ async fn write_touch_frames(
             let encrypted = session.encrypt(&body).map_err(std::io::Error::other)?;
             wire.extend(build_cmd_frame(kind, &encrypted));
         }
-        (wire,session.encoder_epoch,session.is_system_plain())
+        (wire, session.encoder_epoch, session.is_system_plain())
     };
-    if wire.is_empty() { return Ok(true); }
-    if grant.is_none() && !system {stream.write_all(&wire).await?;return Ok(true);}
+    if grant.is_none() && !system {
+        stream.write_all(&wire).await?;
+        return Ok(true);
+    }
     let mut written = 0;
     while written < wire.len() {
         stream.writable().await?;
-        let result=if system {
-            // Revalidate immediately around each nonblocking write. A reconfiguration
-            // during socket backpressure cannot deliver old coordinates to a new canvas.
-            let session=state.lock();
-            if session.encoder_epoch!=epoch || !session.started {None}
-            else if let Some(grant)=grant {grant.with_current(||stream.try_write(&wire[written..]))}
-            else {Some(stream.try_write(&wire[written..]))}
-        } else {grant.unwrap().with_current(||stream.try_write(&wire[written..]))};
+        let session = system.then(|| state.lock());
+        let write = || stream.try_write(&wire[written..]);
+        let result = if session.as_ref().is_some_and(|s| s.encoder_epoch != epoch || !s.started) {
+            None
+        } else if let Some(grant) = grant {
+            // A viewport change forbids starting an old report. Finish a report whose
+            // first byte already went out so the receiving CTRL parser stays in sync.
+            if written == 0 { grant.with_current(write) }
+            else { grant.with_screen_ownership(write) }
+        } else {
+            Some(write())
+        };
         match result {
             None if written == 0 => return Ok(false),
             None => return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "touch ownership changed during CTRL write")),
@@ -1511,6 +1517,156 @@ mod tests {
             stop.clone(), None, |_| panic!("retired owner reopened")).unwrap();
         assert!(output.recv().await.is_none());
         assert!(tokio::time::timeout(Duration::from_millis(1), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn receiver_gated_source_dials_after_display_while_initial_launch_is_pending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = [listener.local_addr().unwrap().port(); 7];
+        for cancel in [false, true] {
+            let stop = Arc::new(DialStop::after_receiver_display());
+            let display = DisplayRequest::new(ReceiverDisplay { size: (1920, 960), ..Default::default() });
+            let (_hub, mut output) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), ports,
+                stop.clone(), Some(display.clone()), |_| {}).unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(25), listener.accept()).await;
+            if early.is_ok() { stop.cancel(); }
+            assert!(early.is_err(), "a historical canvas must not start a receiver-gated source");
+            if cancel { stop.cancel(); }
+            display.send_replace(ReceiverDisplay { confirmed: true, ..Default::default() });
+            if cancel {
+                assert!(output.recv().await.is_none());
+                assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
+            } else {
+                assert!(tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.is_ok(),
+                    "an already-listening source must be usable before the launch callback");
+                assert!(!stop.can_reopen_source());
+                stop.initial_launch_finished();
+                assert!(stop.can_reopen_source());
+                stop.cancel();
+                while output.recv().await.is_some() {}
+                while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(25), listener.accept()).await {}
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receiver_gated_source_counts_refusals_only_after_the_initial_launch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let stop = Arc::new(DialStop::after_receiver_display());
+        let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+        let (reopened, mut requests) = mpsc::unbounded_channel();
+        let (_hub, mut output) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), [port; 7],
+            stop.clone(), Some(display), move |startup| { let _ = reopened.send(startup); }).unwrap();
+
+        assert!(tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.is_err());
+        stop.initial_launch_finished();
+        assert!(tokio::time::timeout(Duration::from_secs(6), requests.recv()).await.is_err());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap(), Some(true));
+        stop.cancel();
+        while output.recv().await.is_some() {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receiver_gated_source_recovers_once_when_only_cmd_is_listening() {
+        let cmd = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ports = [video.local_addr().unwrap().port(); 7];
+        ports[0] = cmd.local_addr().unwrap().port();
+        drop(video);
+        let accept = tokio::spawn(async move { while cmd.accept().await.is_ok() {} });
+        let stop = Arc::new(DialStop::after_receiver_display());
+        let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+        let (reopens, mut reopened) = mpsc::unbounded_channel();
+        let (_hub, mut output) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), ports,
+            stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+
+        assert!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.is_err());
+        stop.initial_launch_finished();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.unwrap(), Some(true));
+        assert!(tokio::time::timeout(Duration::from_secs(12), reopened.recv()).await.is_err());
+        stop.cancel();
+        while output.recv().await.is_some() {}
+        accept.abort();
+    }
+
+    #[test]
+    fn deferred_source_recovery_runs_once_for_a_failed_round_and_skips_recovered_video() {
+        use super::super::{DeferredSourceReopen, SourceReopen};
+        for (video_ready, retired) in [(false, false), (true, false), (false, true)] {
+            let stop = DialStop::after_receiver_display();
+            let mut deferred = DeferredSourceReopen::default();
+            deferred.observe_round(false, Some(SourceReopen::NativeCanvas));
+            assert_eq!(deferred.take_ready(&stop), None);
+            deferred.observe_round(video_ready, None);
+            if retired { stop.cancel(); }
+            stop.initial_launch_finished();
+            assert_eq!(deferred.take_ready(&stop),
+                (!video_ready && !retired).then_some(SourceReopen::NativeCanvas));
+            assert_eq!(deferred.take_ready(&stop), None);
+        }
+    }
+
+    #[test]
+    fn configured_video_revokes_a_queued_source_reopen_ticket() {
+        let stop = DialStop::after_receiver_display();
+        let ticket = stop.queue_reopen(false).unwrap();
+        let sync = watch::Sender::new(VideoSync::Waiting);
+        stop.track_reopen_video(Some(&sync));
+        assert!(stop.reopen_ticket_is_current(ticket));
+        sync.send_replace(VideoSync::Ready);
+        assert!(!stop.reopen_ticket_is_current(ticket));
+        stop.retire_reopen_video();
+        assert!(!stop.reopen_ticket_is_current(ticket));
+        let next = stop.queue_reopen(false).unwrap();
+        assert!(stop.reopen_ticket_is_current(next));
+        stop.cancel();
+        assert!(!stop.reopen_ticket_is_current(next));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receiver_gated_source_refuses_again_after_an_unsubmitted_reopen_is_revoked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let stop = Arc::new(DialStop::after_receiver_display().with_android_reopen_ack());
+        stop.initial_launch_finished();
+        let display = DisplayRequest::new(ReceiverDisplay { confirmed: true, ..Default::default() });
+        let (reopens, mut requests) = mpsc::unbounded_channel();
+        let (_hub, mut output) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), [port; 7],
+            stop.clone(), Some(display), move |startup| { let _ = reopens.send(startup); }).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(12), requests.recv()).await.unwrap(), Some(true));
+        let first = stop.pending_reopen_ticket(true).unwrap();
+        let video = watch::Sender::new(VideoSync::Ready);
+        stop.track_reopen_video(Some(&video));
+        assert!(!stop.submit_reopen(first));
+        stop.retire_reopen_video();
+
+        assert_eq!(tokio::time::timeout(Duration::from_secs(12), requests.recv()).await.unwrap(), Some(true));
+        let second = stop.pending_reopen_ticket(true).unwrap();
+        assert_ne!(first, second);
+        stop.finish_reopen(first);
+        assert!(stop.submit_reopen(second));
+        assert!(!stop.submit_reopen(second));
+        stop.finish_reopen(second);
+        assert!(tokio::time::timeout(Duration::from_secs(12), requests.recv()).await.is_err());
+        stop.cancel();
+        while output.recv().await.is_some() {}
+    }
+
+    #[test]
+    fn configured_video_cancels_initial_entry_for_the_live_round() {
+        let stop = DialStop::after_receiver_display();
+        let sync = watch::Sender::new(VideoSync::Waiting);
+        stop.track_reopen_video(Some(&sync));
+        assert!(stop.needs_initial_entry());
+        sync.send_replace(VideoSync::Ready);
+        assert!(!stop.needs_initial_entry());
+        stop.retire_reopen_video();
+        assert!(stop.needs_initial_entry());
+        stop.initial_launch_finished();
+        assert!(!stop.needs_initial_entry());
     }
 
     #[tokio::test]
