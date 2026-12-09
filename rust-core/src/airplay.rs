@@ -834,6 +834,10 @@ async fn negotiate_connection(
     // 激活等待与后续音频协商期间也必须保持会话存活。
     // 句柄由协商结果持有；协商失败/取消时 Drop 自动停止本轮任务。
     let idle_only = crate::udp_keepalive::idle_only(&p.head_unit_profile, p.id9_screen_bootstrap, mbux_media_compat, desktop);
+    if p.head_unit_profile == "winplay" {
+        // WinPlay can acknowledge feedback late even while video is still flowing.
+        channel.enable_winplay_feedback_grace();
+    }
     let mut heartbeat_tasks = spawn_keepalive_loops(
         channel.clone(), factory.clone(), keep_alive_port, p.car_ip.clone(), stop.clone(), Some(wifi_iap_id), idle_only,
         p.pipeline.clone(),
@@ -1554,6 +1558,52 @@ mod shutdown_tests {
         }
         tokio::time::timeout(Duration::from_secs(4), &mut tasks.0[0]).await
             .expect("two consecutive unanswered feedback requests must end the worker").unwrap();
+    }
+
+    #[tokio::test]
+    async fn winplay_feedback_accepts_a_reply_after_the_default_deadline() {
+        let (control, mut peer) = pair().await;
+        control.enable_winplay_feedback_grace();
+        let (reply, ()) = tokio::join!(
+            control.request_feedback(None),
+            async {
+                let request = read_request(&mut peer).await;
+                tokio::time::sleep(Duration::from_millis(3_400)).await;
+                let cseq = request.cseq().unwrap();
+                peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await.unwrap();
+            },
+        );
+        assert_eq!(reply.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn winplay_feedback_extends_retries_only_while_the_same_video_connection_advances() {
+        use crate::tcp_diagnostics::TcpSnapshot;
+        let (control, mut peer) = pair().await;
+        control.enable_winplay_feedback_grace();
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        pipeline.lock().video_tcp = Some(TcpSnapshot {
+            connection_id: 7, state: Some(1), sampled_ms: 1, acked_bytes: Some(128), ..Default::default()
+        });
+        let worker = tokio::spawn({
+            let control = control.clone();
+            let pipeline = pipeline.clone();
+            async move { run_feedback(&control, None, &pipeline).await }
+        });
+        for expected in 1..=3 {
+            let request = read_request_with_timeout(&mut peer, Duration::from_secs(8)).await;
+            assert_eq!(request.cseq(), Some(expected));
+            if expected == 2 {
+                let mut pipeline = pipeline.lock();
+                let sample = pipeline.video_tcp.as_mut().unwrap();
+                sample.sampled_ms += 1;
+                sample.acked_bytes = Some(256);
+            }
+            // The third request gets no reply and there are no new video ACKs.
+        }
+        let cause = tokio::time::timeout(Duration::from_secs(7), worker).await.unwrap().unwrap();
+        assert!(cause == RtspEndCause::FeedbackFailed);
     }
 
     #[tokio::test]
@@ -5678,6 +5728,7 @@ pub(crate) async fn run_feedback(
 ) -> RtspEndCause {
     let mut first_reply = true;
     let mut previous_failure = None;
+    let mut consecutive_timeouts = 0;
     let mut audio_trace = crate::audio_diagnostics::FeedbackTrace::default();
     let mut video_trace = crate::video_feedback::FeedbackTrace::default();
     let (nav_probe_tx, mut nav_probe_rx) = tokio::sync::mpsc::channel(crate::nav_recovery_diagnostics::FEEDBACK_QUEUE);
@@ -5696,6 +5747,7 @@ pub(crate) async fn run_feedback(
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rtsp = channel.trace_id();
         let target = crate::video_feedback::FeedbackTarget::current(&pipeline.lock(), rtsp);
+        let video_before = channel.winplay_feedback_grace().then(|| pipeline.lock().video_tcp.clone()).flatten();
         let audio_before_queue = audio_snapshot();
         // Bind events before requesting feedback so a reply already in flight cannot be attributed to a later RTP write.
         for _ in 0..crate::nav_recovery_diagnostics::FEEDBACK_QUEUE {
@@ -5710,6 +5762,7 @@ pub(crate) async fn run_feedback(
         });
         match reply {
             Ok(reply) if reply.status() == 200 => {
+                consecutive_timeouts = 0;
                 if let Some(id) = wifi_iap_id { crate::wifi_iap2::feedback(id, true); }
                 audio_trace.set_observation_snapshots(audio_before_queue, audio_snapshot());
                 if let Some(line) = audio_trace.observe(rtsp, reply.cseq(), &reply.body) { channel.log_idc23(line); }
@@ -5744,9 +5797,17 @@ pub(crate) async fn run_feedback(
                 previous_failure = Some(if empty_server_error { FeedbackFailure::EmptyServerError }
                     else { FeedbackFailure::Rejected });
             }
-            Err(crate::rtsp::RequestError::ReplyTimeout(detail)) if previous_failure.is_none() && !channel.is_closed() => {
+            Err(crate::rtsp::RequestError::ReplyTimeout(detail)) if !channel.is_closed() => {
+                consecutive_timeouts += 1;
+                let video_progress = video_ack_progress(video_before.as_ref(), pipeline.lock().video_tcp.as_ref());
+                let retry = previous_failure.is_none() ||
+                    (previous_failure == Some(FeedbackFailure::Timeout) && consecutive_timeouts < 5 && video_progress);
+                if !retry {
+                    channel.log_idc23(format!("AIRPLAY: feedback stopped: {detail}"));
+                    return RtspEndCause::FeedbackFailed;
+                }
                 previous_failure = Some(FeedbackFailure::Timeout);
-                channel.log_idc23(format!("AIRPLAY: feedback 首次应答超时，下个周期使用新 CSeq 再发：{detail}"));
+                channel.log_idc23(format!("AIRPLAY: feedback timeout retry={consecutive_timeouts} video_ack_progress={video_progress}: {detail}"));
             }
             Err(error) => {
                 channel.log_idc23(format!("AIRPLAY: feedback stopped: {error}"));
@@ -5754,6 +5815,17 @@ pub(crate) async fn run_feedback(
             }
         }
     }
+}
+
+fn video_ack_progress(
+    before: Option<&crate::tcp_diagnostics::TcpSnapshot>,
+    after: Option<&crate::tcp_diagnostics::TcpSnapshot>,
+) -> bool {
+    before.zip(after).is_some_and(|(before, after)| {
+        after.state == Some(1) && after.connection_id == before.connection_id &&
+            after.sampled_ms > before.sampled_ms &&
+            before.acked_bytes.zip(after.acked_bytes).is_some_and(|(old, new)| new > old)
+    })
 }
 
 fn emit_rtsp_end(control: &RtspChannel, id: u64, fallback: RtspEndCause) {

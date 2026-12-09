@@ -271,6 +271,7 @@ pub struct RtspChannel {
     pub(crate) id9_trace: std::sync::OnceLock<String>,
     idc23_trace: std::sync::OnceLock<Arc<idc23_trace::Queue>>,
     first_screen_cseq: std::sync::OnceLock<i32>,
+    winplay_feedback_grace: AtomicBool,
 }
 
 const UNCLAIMED_HUD_GRANT: u64 = 1 << 62;
@@ -1012,6 +1013,7 @@ impl RtspChannel {
             id9_trace: std::sync::OnceLock::new(),
             idc23_trace: Default::default(),
             first_screen_cseq: std::sync::OnceLock::new(),
+            winplay_feedback_grace: AtomicBool::new(false),
         });
         (this, inbound)
     }
@@ -1101,10 +1103,19 @@ impl RtspChannel {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn enable_winplay_feedback_grace(&self) {
+        self.winplay_feedback_grace.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn winplay_feedback_grace(&self) -> bool {
+        self.winplay_feedback_grace.load(Ordering::Relaxed)
+    }
+
     pub(crate) async fn request_feedback(&self, previous_failure: Option<FeedbackFailure>) -> Result<RtspMessage, RequestError> {
         let purpose = previous_failure.map_or(RequestPurpose::Ordinary, RequestPurpose::FeedbackRetry);
+        let timeout = if self.winplay_feedback_grace() { 5 } else { 3 };
         self.request_resolved("POST", "/feedback", &[], "application/octet-stream", &[],
-            Duration::from_secs(3), None, purpose, None).await
+            Duration::from_secs(timeout), None, purpose, None).await
     }
 
     pub(crate) async fn request_metrics(&self) -> Result<RtspMessage, RequestError> {
@@ -1525,7 +1536,8 @@ impl RtspChannel {
         if let RequestPurpose::FeedbackRetry(previous) = purpose {
             let transport_confirmed = result.as_ref().is_ok_and(|reply| reply.status() == 200 ||
                 (previous == FeedbackFailure::EmptyServerError && reply.is_empty_server_error()));
-            if !transport_confirmed {
+            if !transport_confirmed && !(previous == FeedbackFailure::Timeout && self.winplay_feedback_grace() &&
+                matches!(&result, Err(RequestError::ReplyTimeout(_)))) {
                 self.record_feedback_failure();
             }
         }
