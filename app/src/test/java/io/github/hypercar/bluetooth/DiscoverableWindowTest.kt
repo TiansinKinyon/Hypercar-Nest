@@ -13,6 +13,17 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DiscoverableWindowTest {
+    @Test fun rejectedStartIsReportedOnlyAfterTokenCleanup() = runTest {
+        val calls = mutableListOf<String>()
+        val outcome = runDiscoverableWindow(
+            start = { calls.add("start"); false },
+            keepOpen = { error("a failed start has no window") },
+            stop = { delay(10); calls.add("cleanup") },
+        )
+        assertEquals(listOf("start", "cleanup"), calls)
+        assertEquals(DiscoverableWindowResult.START_FAILED, outcome)
+    }
+
     @Test fun secondWindowInTheSameAttemptUsesTheRemainingRenewals() = runTest {
         val budget = DiscoverabilityRenewalBudget()
         val renewals = mutableListOf<Long>()
@@ -65,14 +76,21 @@ class DiscoverableWindowTest {
     @Test fun failedRenewLeavesTheOriginalThirtySecondWindowIntact() = runTest {
         var renewals = 0
         var stoppedAt = -1L
+        var recoveryAt = -1L
         val job = launch {
-            runDiscoverableWindow(start = { true }, keepOpen = { true },
+            val outcome = runDiscoverableWindow(start = { true }, keepOpen = { true },
                 renew = { renewals++; false }, stop = { stoppedAt = testScheduler.currentTime })
+            assertEquals(DiscoverableWindowResult.RENEWAL_FAILED, outcome)
+            assertEquals(30_000L, stoppedAt)
+            recoveryAt = testScheduler.currentTime
         }
-        advanceTimeBy(30_001)
+        advanceTimeBy(29_999)
+        assertEquals(-1L, recoveryAt)
+        advanceTimeBy(2)
         assertTrue(job.isCompleted)
         assertEquals(1, renewals)
         assertEquals(30_000L, stoppedAt)
+        assertEquals(stoppedAt, recoveryAt)
     }
 
     @Test fun cancellingImmediatelyBeforeRenewalDoesNotExtendTheWindow() = runTest {

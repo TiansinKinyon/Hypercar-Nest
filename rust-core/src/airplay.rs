@@ -467,7 +467,8 @@ async fn negotiate_connection(
     let result = async {
     // CatPlay bootstrap: 会话 SETUP → /info → 事件通道/保活 → 资源声明 → 屏幕流。
     let control_local = channel.local_addr().await.map_err(|e| format!("读取控制连接本地地址失败: {e}"))?;
-    let timing = TimingServer::start(control_local, |socket| factory.bind_timing_network(socket), p.pipeline.clone())
+    let timing = TimingServer::start(channel.trace_id(), control_local,
+        |socket| factory.bind_timing_network(socket), p.pipeline.clone())
         .map_err(|e| format!("计时服务启动失败 ({control_local}): {e}"))?;
     let propose_buffered = p.proposes_buffered_media(shared_secret.is_some(), &info);
     let bmw_mgu = p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff;
@@ -478,6 +479,10 @@ async fn negotiate_connection(
         &channel, &p.device_id, &p.device_name, timing.port, shared_secret.is_some(), info, p.mbux_screen_bootstrap, p.id9_screen_bootstrap, mbux_media_compat, p.bmw_capabilities, prefer_hevc, propose_buffered, Some(&mut *cleanup), p.wifi_mac_address.as_deref(), cluster, p.request_receiver_stats, bmw_mgu && !p.desktop_receiver, local_focus).await?;
     let same_connection = early_connection == channel.trace_id();
     session_info.bind_main_media_latency_source(&channel, early_connection);
+    let auxiliary_info = session_info.audio_capabilities(same_connection);
+    if !session_info.fresh && !same_connection {
+        emit_log(&format!("AUDIO-CAPS: RTSP#{} ignoring auxiliary audio declarations from retired RTSP#{early_connection}", channel.trace_id()));
+    }
     info = session_info.value;
     if let Some(proof) = migration_proof.as_ref() {
         let key = finish_legacy_migration(proof, &info, session_info.fresh)?;
@@ -983,7 +988,7 @@ async fn negotiate_connection(
         }
     }
 
-    if let Some(task) = crate::mic_probe::spawn(channel.clone(), factory.clone(), shared_secret, p, &info, stop.clone()) {
+    if let Some(task) = crate::mic_probe::spawn(channel.clone(), factory.clone(), shared_secret, p, &auxiliary_info, stop.clone()) {
         keepalive.0.push(task);
     }
     p.pipeline.lock().audio_ready=audio.is_some();
@@ -1011,16 +1016,16 @@ async fn negotiate_connection(
     let speech_resource=Arc::new(crate::speech_resource::SpeechResource::new(channel.clone(),modes.clone(),audio_owned.clone()));
     let route_resource = speech_resource.clone();
     let route_shutdown = screen_session.shutdown.clone();
-    let kinds = independent_audio_kinds(p, &info);
+    let kinds = independent_audio_kinds(p, &auxiliary_info);
     let box_navigation = auxiliary_input.box_navigation && kinds.contains(&crate::aux_setup::Kind::Navigation);
     let buffered_media = audio.as_ref().is_some_and(|out| out.stream_type() == 103);
     let realtime_media_rebuild = supports_realtime_media_rebuild(p, &info, desktop);
     let realtime_media = realtime_media_rebuild && audio.as_ref().is_some_and(|out| out.stream_type() == 102);
-    let shared_input = p.microphone_probe.is_some() && crate::mic_probe::shared_format(&info).is_some();
-    let aux_audio=if shared_input || p.can_bridge_calls(&info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media) {
+    let shared_input = p.microphone_probe.is_some() && crate::mic_probe::shared_format(&auxiliary_info).is_some();
+    let aux_audio=if shared_input || p.can_bridge_calls(&auxiliary_info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media) {
         shared_secret.map(|shared|crate::aux_audio::Session {
             kinds,
-            control:channel.clone(),factory:factory.clone(),params:p.clone(),shared,info:info.clone(),resource:speech_resource.clone(),
+            control:channel.clone(),factory:factory.clone(),params:p.clone(),shared,info:auxiliary_info,resource:speech_resource.clone(),
             receiver_audio_generation: receiver_audio_generation.clone(),
             realtime_media_rebuild,
             box_navigation,
@@ -4356,7 +4361,8 @@ const CONTROLLER_FEATURES: &[&str] = &[
     "uiContext",
     "viewAreas",
     "h.264Level5.1",
-    "enhancedSiri",
+    // On-demand voice recognition uses requestSiri and the negotiated audio streams.
+    // Enhanced Siri also requires continuous input and microphone pre-roll.
     "hevc",
     "iAPChannel",
     "videoPlayback",
@@ -4367,6 +4373,26 @@ fn session_features(mbux: bool, id9: bool, media_compat: bool) -> Vec<Value> {
     // mainBuffered is added separately when the receiver declaration allows buffered media.
     CONTROLLER_FEATURES.iter().filter(|f| !((id9 || media_compat) && **f == "hevc"))
         .map(|f| Value::str(f)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn on_demand_voice_does_not_advertise_enhanced_siri() {
+    for (mbux, id9, media_compat, bmw) in [
+        (false, false, false, false),
+        (false, false, false, true),
+        (false, true, false, true),
+        (false, false, true, false),
+        (true, false, true, false),
+    ] {
+        let body = build_session_setup("device", "phone", 1234, true, mbux, id9, media_compat, false);
+        let initial = bplist::parse(&body).unwrap();
+        let proposed = video_session_features(mbux, id9, media_compat, bmw, true);
+        for features in [initial.get("features").unwrap().as_array().unwrap(), &proposed] {
+            assert!(!features.iter().any(|feature| feature.as_str() == Some("enhancedSiri")));
+        }
+    }
+    assert_eq!(crate::voice_key::message(1), Some(0x20001));
 }
 
 // Codec preference is capability-gated across every profile. Keep all other profile
@@ -4528,6 +4554,16 @@ struct SessionInfo {
 }
 
 impl SessionInfo {
+    fn audio_capabilities(&self, same_connection: bool) -> Value {
+        let mut info = self.value.clone();
+        if !self.fresh && !same_connection {
+            if let Value::Dict(entries) = &mut info {
+                entries.retain(|(key, _)| !matches!(key.as_str(), Some("audioFormats" | "audioLatencies")));
+            }
+        }
+        info
+    }
+
     fn bind_main_media_latency_source(&self, channel: &RtspChannel, early_connection: u64) {
         let rtsp = channel.trace_id();
         let source = if self.fresh { rtsp } else { early_connection };
@@ -4536,6 +4572,24 @@ impl SessionInfo {
             emit_log(&format!("AUDIO-LATENCY: RTSP#{rtsp} ignoring main media declaration from retired RTSP#{source}"));
         }
     }
+}
+
+#[test]
+fn retired_info_cannot_supply_auxiliary_audio_formats_or_latency() {
+    let mut info = SessionInfo {
+        value: Value::dict(vec![("model", Value::str("BMW")),
+            ("audioFormats", Value::array(vec![])), ("audioLatencies", Value::array(vec![]))]),
+        fresh: false,
+        bmw_map_context: false,
+        setup_accepted_at: std::time::Instant::now(),
+    };
+    let retired = info.audio_capabilities(false);
+    assert_eq!(retired.get("model").and_then(Value::as_str), Some("BMW"));
+    assert!(retired.get("audioFormats").is_none());
+    assert!(retired.get("audioLatencies").is_none());
+    assert!(info.audio_capabilities(true).get("audioFormats").is_some());
+    info.fresh = true;
+    assert!(info.audio_capabilities(false).get("audioFormats").is_some());
 }
 
 async fn setup_and_read_info(
@@ -5124,6 +5178,9 @@ async fn retire_realtime_media(channel: &RtspChannel, kind: i64, timeout: Durati
 
 pub(crate) fn validate_realtime_teardown(reply: &crate::rtsp::RtspMessage, kind: i64) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727;
+    if kind == 101 && !reply.first_line.starts_with("RTSP/") {
+        return Err("type101 teardown has no RTSP confirmation".into());
+    }
     let validate_scope = |entry: &Value| {
         if entry.get("streamConnectionID").is_some() {
             return Err(format!("type{kind} teardown result covers only a stream ID"));
@@ -5517,6 +5574,10 @@ pub(crate) async fn negotiate_realtime_audio(
         } else {
             None
         };
+        crate::traffic_qos::configure_audio(&udp, "media_rtp", false, channel.trace_id(), conn_id);
+        if let Some(socket) = sync.as_ref().or_else(|| listening.as_ref().map(|(socket, _)| socket)) {
+            crate::traffic_qos::configure_audio(socket, "media_rtcp", false, channel.trace_id(), conn_id);
+        }
         emit_log(&format!(
             "AIRPLAY: ✓ 音频流就绪 data={data_port} control={control_port}（{codec:?} {}Hz/SPF{}）", codec.rate(), codec.spf()
         ));
@@ -5655,7 +5716,7 @@ pub(crate) async fn run_feedback(
                 if let (Some(target), Some(cseq)) = (target, reply.cseq()) {
                     let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
                     if let Some(line) = video_trace.observe(pipeline, &target, rtsp, cseq, &reply.body, now_ms) {
-                        channel.log_idc23(line);
+                        crate::media_log::offer(line);
                     }
                 }
                 if previous_failure.take().is_some() {

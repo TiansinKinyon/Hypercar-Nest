@@ -86,7 +86,7 @@
     <string name="phone_control_channel_connected">"控制已连接"</string>
     <string name="phone_connection_retry_hint">"请检查蓝牙与车机状态后重试"</string>
     <string name="phone_bmw_invitation_hint">"尚未收到宝马车机邀请。可让车机重新搜索本机，或在车机上重新选择本设备。"</string>
-    <string name="phone_enable_discoverability">"允许蓝牙可发现 30 秒"</string>
+    <string name="phone_enable_discoverability">"允许蓝牙可发现"</string>
     <string name="phone_complete_the_setup_guide_first">"请先完成使用引导"</string>
     <string name="phone_on">"已开启"</string>
     <string name="phone_off">"已关闭"</string>
@@ -212,7 +212,7 @@
     <string name="phone_remove_previous_pairing_records">"② 删除以前的配对记录"</string>
     <string name="phone_guide_forget_devices">"如果这部手机以前和这台车配对过，请先在手机蓝牙设置中取消配对这台车，再在车机「移动设备」列表里删除这部手机。第一次配对可跳过这一步。"</string>
     <string name="phone_guide_pair_title">"③ 发起连接并确认配对"</string>
-    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现 30 秒」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
+    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
     <string name="phone_guide_vehicle_tip">"当前车机：%1$s\n\n"</string>
     <string name="phone_check_the_picture_and_sound">"④ 确认画面和声音"</string>
     <string name="phone_guide_verify_connection">"看到「已连接」后，确认车机有投屏画面，试一下触摸和声音。\n\n下次上车时，请在解锁车辆前确认「上车自动连接」已开启，或先在首页手动点「启动连接」。自动连接需要在「权限与后台」允许悬浮窗。"</string>
@@ -313,16 +313,18 @@
     <string name="phone_paired">"已配对"</string>
     <string name="phone_enhanced_discovery">"增强发现"</string>
     <string name="phone_clear_pairing">"清除配对"</string>
-    <string name="phone_enter_mac_manually">"手动输入 MAC…"</string>
     <string name="phone_clear_all_pairing_identities">"清除全部配对身份"</string>
     <string name="phone_reset_pairing_hint">"清除所有车机的本地身份、配对记录与关联。仅清除某台车机，请使用目标车机列表右侧的按钮。"</string>
     <string name="phone_reset_head_unit_pairing">"清除该车机配对"</string>
+    <string name="phone_pairing_proof_failed">"车机身份校验失败"</string>
+    <string name="phone_pairing_recovery_unknown">"本轮无法确认车机身份。请在设置中核对目标车机。"</string>
+    <string name="phone_pairing_recovery_ready">"可清除 %1$s 的配对，再按提示重新配对。"</string>
+    <string name="phone_pairing_recovery_stop_first">"先停止连接，再重新配对 %1$s。"</string>
+    <string name="phone_pairing_recovery_expired">"这轮连接已结束或车机已切换，请重新核对目标车机。"</string>
     <string name="phone_reset_all_warning">"将清除所有车机的本地配对身份、身份备份、已配对标记、Wi-Fi 关联、增强发现授权与 MFi 记忆。\n\n目标车机设为未指定。分辨率、车机型号等设置与系统蓝牙配对保留。\n\n下次连接将重新生成身份；请在车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_reset_single_warning">"仅清除车机：%1$s\n\n· 清除该车机的本地配对身份与已配对标记\n· 清除该车机的 Wi-Fi 关联和增强发现授权\n· 若当前指定的是该车机，则改为未指定\n\n其它车机的配对与设置保留，本机系统蓝牙配对不删除。\n\n下次连接会为该车机生成独立身份。请在该车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_clear_all">"清除全部"</string>
     <string name="phone_clear_this_head_unit">"清除该车机"</string>
-    <string name="phone_manual_target_hint">"简化实现：手动输入蓝牙 MAC 与名称（与系统蓝牙设置一致）"</string>
-    <string name="phone_manual_target_name">"车机名称（如 BMW X6 ID8.5）"</string>
     <string name="phone_resolution_and_frame_rate">"分辨率与帧率"</string>
     <string name="phone_fallback_resolution_hint">"优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 1920×1080，下次连接生效。"</string>
     <string name="phone_width">"宽"</string>
@@ -458,4 +460,9 @@
     <string name="phone_miauto_selected">已选择 MiAuto (CarLink)</string>
     <string name="phone_select_miauto">选择 MiAuto (CarLink)</string>
     <string name="phone_install_miauto">请先在运行 HyperCar 的设备上安装 MiAuto</string>
+    <string name="phone_developer_menu">开发者菜单</string>
+    <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
+    <string name="phone_show_developer_menu">显示开发者菜单</string>
+    <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
+    <string name="phone_developer_menu_empty">暂无测试工具。</string>
 </resources>

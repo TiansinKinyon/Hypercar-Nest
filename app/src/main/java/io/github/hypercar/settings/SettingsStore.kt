@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.hypercar.bluetooth.CarTargetPolicy
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
@@ -79,19 +80,18 @@ object SettingsStore {
     private const val KEY_PAIRED_CARS = "paired_cars"
     private const val KEY_BMW_ID85_PHONE_IDENTITY = "bmw_id85_phone_identity_"
 
-    /** MAC 格式（字段写入前先大写归一，再按此校验；不合法直接存 null）。 */
+    /** The retired manual target field could leave malformed addresses in existing installs. */
+    val targetCarMac: String?
+        get() = CarTargetPolicy.normalizeAddress(p().getString(KEY_TARGET_MAC, null))
 
-    /** 目标车机（多车场景）：null = 自动（来者不拒）。 */
-    var targetCarMac: String?
-        get() = p().getString(KEY_TARGET_MAC, null)
-        set(v) = p().edit().putString(KEY_TARGET_MAC, v).apply()
-
-    var targetCarName: String?
-        get() = p().getString(KEY_TARGET_NAME, null)
-        set(v) = p().edit().putString(KEY_TARGET_NAME, v).apply()
+    val targetCarName: String?
+        get() = if (targetCarMac != null) p().getString(KEY_TARGET_NAME, null) else null
 
     fun setTargetCar(mac: String?, name: String?) {
-        p().edit().putString(KEY_TARGET_MAC, mac).putString(KEY_TARGET_NAME, name).apply()
+        val target = CarTargetPolicy.normalizeAddress(mac)
+        p().edit().putString(KEY_TARGET_MAC, target)
+            .putString(KEY_TARGET_NAME, name?.takeIf { target != null && it.isNotBlank() })
+            .apply()
     }
 
     /** 清理临时排查版留下的组件禁用；正式行为仅由 autoConnect 控制。 */
@@ -111,6 +111,23 @@ object SettingsStore {
         }
         p().edit().remove("listening_disabled").apply()
     }
+
+    val developerModeEnabled: Boolean
+        get() = p().getBoolean("developer_mode_enabled", false)
+
+    fun showDeveloperMenu() {
+        if (developerMenuVisible) return
+        p().edit().putBoolean("developer_mode_enabled", true).putBoolean("developer_menu_visible", true).apply()
+        SettingsRevision.bump()
+    }
+
+    var developerMenuVisible: Boolean
+        get() = developerModeEnabled && p().getBoolean("developer_menu_visible", true)
+        set(value) {
+            if (!developerModeEnabled || developerMenuVisible == value) return
+            p().edit().putBoolean("developer_menu_visible", value).apply()
+            SettingsRevision.bump()
+        }
 
     var appThemeMode: AppThemeMode
         get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
@@ -312,7 +329,8 @@ object SettingsStore {
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
             it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
-                it.startsWith("toyota_library_route.") || it.startsWith(KEY_COMPATIBILITY_CAFF)
+                it.startsWith("toyota_library_route.") ||
+                it.startsWith(KEY_COMPATIBILITY_CAFF)
         }.forEach { editor.remove(it) }
         editor.apply()
     }

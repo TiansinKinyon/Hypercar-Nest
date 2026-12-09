@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.VideoEncodingSelection
@@ -105,13 +106,13 @@ object CarUiCaster {
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
-    suspend fun start(context: Context, component: ComponentName? = null,
+    suspend fun start(context: Context, attempt: Long = 0, component: ComponentName? = null,
                       rebuildDisplay: Boolean = false,
                       current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
             if (rebuildDisplay && running) stopLocked()
-            startLocked(context.applicationContext, ticket, component = component) { lifecycle.isCurrent(ticket) && current() }
+            startLocked(context.applicationContext, ticket, attempt, component = component) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
 
@@ -428,6 +429,21 @@ object CarUiCaster {
                 val activityState = "$lockState $homeState"
                 val map = MapPreview.diagnosticDisplay()
                 val output = MapPreview.currentProjectionOutput()
+                output?.cardFirstFrame?.let { probe ->
+                    val firstAt = probe.atMs
+                    val frame = firstAt > 0L && !probe.frameReported
+                    val timeout = firstAt == 0L && !probe.timeoutReported &&
+                        SystemClock.uptimeMillis() - probe.routeStartedAtMs >= 2_000L
+                    if ((frame || timeout) && active() &&
+                        output === MapPreview.currentProjectionOutput()) {
+                        probe.frameReported = frame
+                        val result = if (timeout) "frame_timeout" else if (probe.timeoutReported) "late_frame" else "frame"
+                        if (timeout) probe.timeoutReported = true
+                        probe.trace.log("map_card_frame", "mapDisplay=${output.display.id} " +
+                            "routeStartedUptimeMs=${probe.routeStartedAtMs} firstSurfaceUptimeMs=${firstAt.takeIf { it > 0 } ?: "unknown"} " +
+                            "result=$result")
+                    }
+                }
                 val mode = map?.let(::mapMode)
                 val mapState = map?.let { "$lockState mode=$mode ${displayState(it.id, displays?.getDisplay(it.id))}" }
                 val activityKey = "$id $mainAlive $activityState map=${map?.id} $mapState"
@@ -576,13 +592,13 @@ object CarUiCaster {
                                     frameRestartStarted = true
                                     log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
                                     stopForRecovery(keepAudio = true)
-                                    startLocked(app, ticket, keepAudio = true, component = component, current = ::active)
+                                    startLocked(app, ticket, attempt, keepAudio = true, component = component, current = ::active)
                                 }
                             } else {
                                 log("recovery rebuilding source oldDisplayId=$id")
                                 lifecycle.restart(ticket, ::active, { stopForRecovery() }) {
                                     if (privateHomeUnavailable) privateFallbackTicket = ticket
-                                    startLocked(app, ticket, preserveAudioRecovery = true, component = component, current = ::active)
+                                    startLocked(app, ticket, attempt, preserveAudioRecovery = true, component = component, current = ::active)
                                 }
                             }
                             val rebuilt = result != null && running
@@ -615,6 +631,7 @@ object CarUiCaster {
     private suspend fun startLocked(
         context: Context,
         ticket: Long,
+        attempt: Long,
         keepAudio: Boolean = false,
         preserveAudioRecovery: Boolean = keepAudio,
         component: ComponentName? = null,
@@ -634,6 +651,10 @@ object CarUiCaster {
             stopLocked(keepAudio = true)
         }
         if (running) {
+            val trace = MainScreenFirstFrame.home(attempt, ticket, reuse = true)
+            trace?.log("home_reused", "homeDisplay=$displayId mapActive=${MapController.mapActive}")
+            caster?.traceFirstFrame(trace)
+            MapController.traceReusedFullscreen(trace)
             // A new native engine needs the touch callback and source dimensions again.
             if (independentFrameSink == null) installTouchListener()
             if (!keepAudio) CarAudioCapture.start(context, independentAudioSink, component?.packageName)
@@ -684,6 +705,8 @@ object CarUiCaster {
             break
         }
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
+        val trace = MainScreenFirstFrame.home(attempt, ticket, reuse = false)
+        c.traceFirstFrame(trace)
         HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
@@ -699,7 +722,7 @@ object CarUiCaster {
         }
         // Reclaim dead encoder displays without destroying the retained navigation task.
         MapPreview.init(context)
-        MapPreview.prepareProjection(ticket)
+        MapPreview.prepareProjection(ticket, trace)
         // Probe the shell display capabilities before any display can feed this encoder.
         appComponent = component
         if (component != null) c.setPushing(false)
@@ -724,6 +747,7 @@ object CarUiCaster {
             }
         } else null
         if (launch == null) {
+            trace?.log("home_attach_failed", "shellDisplay=$shellHomeDisplayId")
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return if (component != null && homeId(created) > 0) {
                 "${component.packageName} 未能在 CarPlay 虚拟屏上打开，请查看诊断日志"
@@ -732,10 +756,12 @@ object CarUiCaster {
             }
         }
         if (!current()) {
+            trace?.log("home_cancelled", "homeDisplay=$displayId")
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "首页启动已取消"
         }
         if (independentFrameSink == null) installTouchListener()
+        trace?.log("home_attached", "homeDisplay=$displayId canvas=${width}x$height")
         if (component == null) MapController.init(context, c)
 
         // 会话期 CPU 常醒 + 虚拟屏独立显示组：锁屏/息屏后车机 UI 仍保持 60fps，
