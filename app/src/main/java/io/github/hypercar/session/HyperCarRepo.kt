@@ -6105,12 +6105,16 @@ object HyperCarRepo {
         }
     }
 
-    /** 手机当前挂着的 Wi-Fi 网络（很可能就是用户手动连上的车机热点）。 */
+    /** Wi-Fi station networks that can carry the CarPlay hotspot connection. */
     private fun wifiNetworks(context: Context): List<Network> {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         return runCatching {
             cm.allNetworks.filter { network ->
-                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                val caps = cm.getNetworkCapabilities(network) ?: return@filter false
+                val name = cm.getLinkProperties(network)?.interfaceName
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_WIFI_P2P) &&
+                    name?.startsWith("p2p") != true
             }
         }.getOrDefault(emptyList())
     }
