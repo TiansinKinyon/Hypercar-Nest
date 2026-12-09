@@ -15,6 +15,7 @@ import android.os.Messenger
 import android.os.SystemClock
 import io.github.hypercar.bridge.CarLinkBridge as Wire
 import io.github.hypercar.carui.MediaPlaybackPositionAnchor
+import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.iap2.Iap2CallReport
 import io.github.hypercar.iap2.Iap2CallSample
 import io.github.hypercar.iap2.Iap2CallState
@@ -119,7 +120,7 @@ internal object MiAutoBridge {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             if (closed || active.get() !== this || !current()) return
             remote = Messenger(binder)
-            sendRaw(Wire.ATTACH, Wire.VERSION)
+            sendRaw(Wire.ATTACH, Wire.VERSION, Wire.CAP_RETURN_TO_CAR)
         }
 
         override fun onServiceDisconnected(name: ComponentName) { reset() }
@@ -184,6 +185,10 @@ internal object MiAutoBridge {
                 }
                 Wire.RECORDING -> recording = linked && msg.arg1 != 0
                 Wire.LINK -> updateCarLink(msg.arg1 != 0)
+                Wire.RETURN_TO_CAR -> if (linkedToPhone) {
+                    val queued = RustCoreBridge.nativeRequestHostUi()
+                    HyperCarRepo.log("CARUI: 返回车机 package=$packageName queued=$queued")
+                }
                 Wire.CLUSTER_FRAME -> HudSourceWrites.publish {
                     if (!linkedToPhone) return@publish
                     val generation = if (openHc) {
