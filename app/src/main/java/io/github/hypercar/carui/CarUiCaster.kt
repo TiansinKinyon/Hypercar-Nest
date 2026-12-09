@@ -122,11 +122,16 @@ object CarUiCaster {
         return lifecycle.start(ticket, current, { stopLocked() }) {
             // Also stop receivers the user opened outside this projection session.
             val toStop = (listOfNotNull(receiverPackage) + otherPackages).distinct().filter { it != packageName }
+            var stoppedAll = true
             for (other in toStop) {
-                if (!current() || !forceStopReceiver(other)) return@start false
-                if (receiverPackage == other) receiverPackage = null
+                if (!current()) return@start false
+                if (forceStopReceiver(other)) {
+                    if (receiverPackage == other) receiverPackage = null
+                } else {
+                    stoppedAll = false
+                }
             }
-            if (!current()) return@start false
+            if (!stoppedAll || !current()) return@start false
             receiverPackage = packageName
             true
         } == true

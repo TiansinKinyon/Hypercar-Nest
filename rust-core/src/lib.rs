@@ -1308,6 +1308,34 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNa
 ) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushOpenHcAssistantAudio(
+    env: JNIEnv, _class: JClass, token: jlong, pcm: JByteArray, rate: jint, channels: jint, init: jboolean,
+) {
+    if !(8_000..=48_000).contains(&rate) || !(1..=2).contains(&channels) { return; }
+    let Ok(len) = env.get_array_length(&pcm) else { return; };
+    if !(2..=8192).contains(&len) || len % (channels * 2) != 0 { return; }
+    let Ok(data) = env.convert_byte_array(&pcm) else { return; };
+    let (rate, channels) = (rate as u32, channels as u8);
+    if let Some(handle) = ENGINE.lock().as_ref()
+        .filter(|h| h.voice_input.token == token as u64 && !h.shutdown.requested()) {
+        if init != JNI_FALSE {
+            let _ = handle.source_tx.send(engine::SourceEvent::VoiceAudioInit { rate, channels });
+        }
+        let _ = handle.source_tx.send(engine::SourceEvent::VoiceAudioData { rate, channels, data });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopOpenHcAssistantAudio(
+    _env: JNIEnv, _class: JClass, token: jlong,
+) {
+    if let Some(handle) = ENGINE.lock().as_ref()
+        .filter(|h| h.voice_input.token == token as u64 && !h.shutdown.requested()) {
+        let _ = handle.source_tx.send(engine::SourceEvent::VoiceAudioStop);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeBeginNavigationRoute(
     _env: JNIEnv, _cls: JClass,
 ) { send_navigation_audio(engine::SourceEvent::NavigationRouteStarted); }

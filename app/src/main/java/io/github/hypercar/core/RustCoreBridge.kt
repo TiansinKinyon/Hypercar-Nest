@@ -258,6 +258,8 @@ object RustCoreBridge {
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
     external fun nativeResetNavigationAudio()
+    external fun nativePushOpenHcAssistantAudio(token: Long, pcm: ByteArray, rate: Int, channels: Int, init: Boolean)
+    external fun nativeStopOpenHcAssistantAudio(token: Long)
     external fun nativeBeginNavigationRoute()
     external fun nativeEndNavigationRoute()
 

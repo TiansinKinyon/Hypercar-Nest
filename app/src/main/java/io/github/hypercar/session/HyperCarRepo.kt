@@ -493,6 +493,7 @@ object HyperCarRepo {
     /** 当前车机档案（设置里可切换；每次连接重新读取）。 */
     @Volatile private var sessionProfile: HeadUnitProfile? = null
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
+    internal fun supportsOpenHcAudio(): Boolean = headUnitProfile.airplayAudioEnabled
     private val headUnitProfile: HeadUnitProfile
         get() = sessionProfile ?: HeadUnitProfiles.current().withSelectedCaffCompatibility()
 
@@ -609,6 +610,8 @@ object HyperCarRepo {
     @Volatile private var sessionCallAudioEnabled = false
     private var sessionSelfCallAudio = false
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
+    private val sessionMayUseOpenHc: Boolean get() =
+        sessionCarSource == OpenHcSource.ID || sessionCarSource == PhoneProjectionSource.ID
     internal val miAutoSessionActive: Boolean get() =
         hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
             activeProjectionSource(projectionPage.value) == MiAutoSource.ID
@@ -3241,6 +3244,19 @@ object HyperCarRepo {
         val invited = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
             if (!precheckDegradedMode(context)) return
+            val receiverPackages = MiAutoSource.installedPackages(context) + listOfNotNull(OpenHcSource.installedPackage(context))
+            if (receiverPackages.isNotEmpty()) {
+                fun current() = sessionLive.get() && connectionAttemptId == diagnosticId && !userDisconnectRequested
+                if (!current()) return
+                // A standalone receiver may already be negotiating Wi-Fi Direct. Release it before CarPlay negotiates.
+                if (ShizukuTools.isReady) {
+                    val released = CarUiCaster.prepareProjectionReceiver(null, receiverPackages, ::current)
+                    if (!current()) return
+                    if (!released) log("CONNECT: 未能停止所有投屏接收端，继续尝试 CarPlay 连接")
+                } else {
+                    log("CONNECT: Shizuku 未就绪，无法停止投屏接收端")
+                }
+            }
             // 无 Shizuku 时由系统处理入网确认。手机身份在下面单独解析。
             if (!ShizukuTools.isReady) {
                 // 降级模式预检：权限缺失/定位服务关闭时提前失败并给出可操作原因，
@@ -4066,7 +4082,7 @@ object HyperCarRepo {
                                 ?.let { io.github.hypercar.iap2.Iap2Peer.modelFor(it) } ?: mdnsEndpoint?.model,
                             headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemCarLife,
                             systemCarLifeCallAudio = sessionCallAudioEnabled,
-                            selfCallAudio = sessionSelfCallAudio,
+                            selfCallAudio = sessionSelfCallAudio || sessionMayUseOpenHc,
                             bondedReceiverName = m2proReceiver?.let(::bondedNameOf),
                             m2proCanLearn = m2proCanLearn)
                         val densoPeer = receiver != null &&
@@ -6307,6 +6323,7 @@ object HyperCarRepo {
             if (state == "call_audio_stopping") {
                 val token = detail.substringBefore(' ').toLongOrNull() ?: return
                 val offer = detail.substringAfter(" offer=", "").toLongOrNull() ?: return
+                if (MiAutoBridge.isOpenHcCallToken(token)) return
                 scope.launch {
                     val status = io.github.hypercar.spike.SpikeShell.awaitCallAudioOfferStatus(token, offer)
                     if (status != null) log("CALL-AUDIO: stop endpoint token=$token offer=$offer $status")
@@ -6356,9 +6373,14 @@ object HyperCarRepo {
                     }
                 }
                 "call_audio_armed" -> {
-                    if (!sessionLive.get() || !sessionCallAudioEnabled) return
-                    val context = appContext() ?: return
+                    if (!sessionLive.get() || !engineCallbacks.isCurrent(callbackOwner)) return
                     val token = detail.substringBefore(' ').toLongOrNull() ?: return
+                    if (sessionMayUseOpenHc) {
+                        MiAutoBridge.armOpenHcCall(callbackOwner, token)
+                        return
+                    }
+                    if (!sessionCallAudioEnabled) return
+                    val context = appContext() ?: return
                     val rate = detail.substringAfter(' ').toIntOrNull() ?: return
                     val receiver = sessionReceiverMac
                     val attempt = connectionAttemptId
