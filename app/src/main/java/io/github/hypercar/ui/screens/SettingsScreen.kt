@@ -1581,7 +1581,7 @@ fun CarSourceSection(
                         add("car_ui" to stringResource(R.string.phone_hypercar_interface))
                         if (carWithLabel != null) add("carwith" to carWithLabel)
                         add("system_carlife" to "CarLife+")
-                        add(MiAutoSource.ID to "MiAuto")
+                        add(MiAutoSource.ID to "MiAuto (CarLink)")
                         add(OpenHcSource.ID to "OpenHC (HiCar)")
                         add(PhoneProjectionSource.ID to stringResource(R.string.phone_projection_choice_source))
                     },
@@ -1696,7 +1696,7 @@ fun CarSourceSection(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
             Spacer(Modifier.height(16.dp))
-            Text("MiAuto", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text("MiAuto (CarLink)", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
             Text(stringResource(R.string.phone_miauto_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             CapsuleButton(
