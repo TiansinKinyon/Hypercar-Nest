@@ -129,6 +129,14 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
+    var bmwInstrumentProbe: Boolean
+        get() = p().getBoolean("bmw_instrument_probe", false)
+        set(value) {
+            if (bmwInstrumentProbe == value) return
+            p().edit().putBoolean("bmw_instrument_probe", value).apply()
+            SettingsRevision.bump()
+        }
+
     var appThemeMode: AppThemeMode
         get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
         set(value) {
@@ -415,7 +423,7 @@ object SettingsStore {
         }
 
     var videoFps: Int
-        get() = p().getInt(KEY_FPS, 60)
+        get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     var videoQuality: VideoQuality
@@ -646,6 +654,7 @@ object SettingsStore {
                 (carVoiceRecognition || miAutoVoice)).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")
+            append("\"bmw_instrument_probe\":").append(bmwInstrumentProbe).append(",")
             append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"skip_bluetooth_handoff\":").append(profile.skipBluetoothHandoff).append(",")

@@ -57,6 +57,7 @@ pub struct AirplayParams {
     pub keep_alive_stats: bool,
     pub request_receiver_stats: bool,
     pub bmw_box_bootstrap: bool,
+    pub bmw_instrument_probe: bool,
     pub skip_bluetooth_handoff: bool,
     pub m2pro_bluetooth_handoff: bool,
     pub m2pro_can_learn: bool,
@@ -251,6 +252,9 @@ async fn negotiate_connection(
     };
     let (mut channel, mut control_inbound) = spawn_control(read, write);
     emit_log(&format!("AIRPLAY: 控制连接 RTSP#{} 开始", channel.trace_id()));
+    if p.head_unit_profile == "bmw_id85" {
+        emit_log(&format!("CLUSTER-PROBE: RTSP#{} connection start enabled={}", channel.trace_id(), p.bmw_instrument_probe));
+    }
 
     // 保留配对前的 best-effort 身份读取，供旧凭证公钥索引兼容使用。
     // 此阶段的 455 不表示缺少显示能力；显示信息在会话 SETUP 成功后重新读取。
@@ -3214,6 +3218,18 @@ mod display_size_tests {
     async fn carwith_contacts_follow_the_current_written_video_config() {
         use crate::screen::{build_avcc, ScreenCipher, ScreenSender};
         use crate::pipeline::Pipeline;
+        async fn write_picture(sender: &mut ScreenSender, pipeline: &Mutex<Pipeline>, annexb: &[u8]) {
+            let frames = sender.frames_sent();
+            sender.send_video_annexb(annexb, (frames + 1) * 1000).await.unwrap();
+            assert_eq!(sender.frames_sent(), frames + 1);
+            let mut p = pipeline.lock();
+            if sender.connection_id().is_some_and(|id| {
+                p.video_frame_is_current(id, 0, 0) && p.main_video_connection.as_ref().is_some_and(|video| video.id == id)
+            }) {
+                p.set_screen_config_size(sender.written_header_size());
+            }
+        }
+        let idr = [0,0,1,0x65,0x88,0x84];
         let pipeline = Arc::new(Mutex::new(Pipeline::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let connect = |id| {
@@ -3242,6 +3258,9 @@ mod display_size_tests {
         // The 2560x744 SPS overrides the sender's 2736x800 size hint (passthrough/fallback).
         let native = build_avcc(&[0x67,0x42,0x0,0x28,0xf4,0x1,0x40,0xb,0xff,0x2a], &[0x68,1]);
         sender.send_config(&native).await.unwrap();
+        assert_eq!(touch(true,176,283), None);
+        assert_eq!(touch(false,176,283), None);
+        write_picture(&mut sender, &pipeline, &idr).await;
         assert_eq!(touch(true,176,283), Some((0,88,255)));
         assert_eq!(touch(true,2700,790), Some((2,2559,743)));
         assert_eq!(touch(false,2700,790), Some((1,2559,743)));
@@ -3256,16 +3275,21 @@ mod display_size_tests {
         // First config of the replacement sender is pending. A stale sender cannot publish again.
         let mut replacement = connect(2).await;
         sender.send_config(&native).await.unwrap();
+        write_picture(&mut sender, &pipeline, &idr).await;
         assert_eq!(touch(true,176,283), None);
         assert_eq!(touch(false,176,283), None);
         // Without parseable SPS the header uses the sender's output size (full hardware stretch).
         let full = build_avcc(&[0x67,0x42,0,0x1f], &[0x68,1]);
         replacement.send_config(&full).await.unwrap();
         drop(sender);
+        assert_eq!(touch(true,0,0), None);
+        assert_eq!(touch(false,0,0), None);
+        write_picture(&mut replacement, &pipeline, &idr).await;
         assert_eq!(touch(true,0,0), Some((0,0,0)));
         assert_eq!(touch(true,1368,400), Some((2,1280,372)));
         assert_eq!(touch(false,2735,799), Some((1,2559,743)));
         replacement.send_config(&native).await.unwrap();
+        write_picture(&mut replacement, &pipeline, &idr).await;
         assert_eq!(touch(true,176,283), Some((0,88,255)));
         replacement.reset_source();
         assert_eq!(touch(false,0,0), Some((3,88,255)));
@@ -3274,12 +3298,14 @@ mod display_size_tests {
         assert_eq!(touch(true,176,283), None);
         assert_eq!(touch(false,176,283), None);
         *source.lock() = (1280,372);
+        write_picture(&mut replacement, &pipeline, &idr).await;
         assert_eq!(touch(true,176,284), Some((0,44,128)));
-        replacement.send_config(&native).await.unwrap();
+        write_picture(&mut replacement, &pipeline, &idr).await;
         assert_eq!(touch(true,176,284), Some((2,44,128)));
         replacement.reset_source();
         replacement.send_config(&native).await.unwrap();
-        // Config disappeared and returned before the next HID report.
+        write_picture(&mut replacement, &pipeline, &idr).await;
+        // The canvas disappeared and returned before the next HID report.
         assert_eq!(touch(true,176,284), Some((3,44,128)));
         assert_eq!(touch(true,176,284), None);
         assert_eq!(touch(false,176,284), None);
@@ -4907,7 +4933,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
-        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
+        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, bmw_instrument_probe:false, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
         encoder_size:Arc::new(Mutex::new((1920,720))), touch_size:Arc::new(Mutex::new((1920,720))),
@@ -6391,6 +6417,34 @@ fn system_carlife_touch_waits_for_composited_video_and_excludes_bars() {
     assert!(!mapping.contains(217, 6));
     let center = mapping.point(0, 959, 423);
     assert_eq!((center.x, center.y), (960, 540));
+}
+
+#[cfg(test)]
+#[test]
+fn carwith_id9_touch_follows_written_content_and_excludes_bottom_controls() {
+    use crate::display_layout::{Rect, ViewportProjection};
+    let display = (2880, 960);
+    let source = (2560, 748);
+    let view = Rect { x: 10, y: 4, w: 2860, h: 836 };
+    let projection = ViewportProjection { canvas: display, view };
+    let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+    let surface = TouchSurface::for_receiver(true, false, display, None, &pipeline);
+    {
+        let mut p = pipeline.lock();
+        p.set_screen_config_size(Some(display));
+        p.viewport_projection = Some(projection);
+        p.present_viewport(projection.content((2560, 900)));
+    }
+    let old = surface.mapping(display, source).unwrap();
+    assert!(!old.contains(10, 4));
+    assert!(pipeline.lock().present_viewport(view));
+    let mapping = surface.mapping(display, source).unwrap();
+    assert_ne!(mapping.config_generation, old.config_generation);
+    assert_eq!(mapping.point(0, 10, 4), TouchPoint { id: 0, x: 0, y: 0 });
+    assert_eq!(mapping.point(0, 2869, 839), TouchPoint { id: 0, x: 2559, y: 747 });
+    assert!(!mapping.contains(1440, 840));
+    assert!(!pipeline.lock().present_viewport(view));
+    assert_eq!(surface.mapping(display, source).unwrap().config_generation, mapping.config_generation);
 }
 
 #[cfg(test)]

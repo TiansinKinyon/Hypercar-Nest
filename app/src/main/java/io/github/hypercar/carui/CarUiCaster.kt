@@ -68,8 +68,6 @@ object CarUiCaster {
     @Volatile private var touchListener: CastTouchListener? = null
 
     private var caster: SpikeCaster? = null
-    private var encoderTargetFps = 0
-    private var encoderTargetQuality = VideoQuality.STANDARD
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var appComponent: ComponentName? = null
@@ -636,40 +634,41 @@ object CarUiCaster {
         component: ComponentName? = null,
         current: () -> Boolean,
     ): String {
+        if (!current()) return "会话已停止，取消界面启动"
+        val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
+        if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
         val desiredCodec = SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
         val requested = SettingsStore.encodingPlan.copy(
             quality = if (isYadeaSource) VideoQuality.STANDARD else SettingsStore.videoQuality,
         )
         val limited = SettingsStore.receiverMaxFps != null
-        if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
-                encoderTargetQuality != requested.quality ||
+        if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
                 caster?.receiverRateLimited != limited || appComponent != component)) {
-            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target_fps=${requested.fps}")
+            HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
             // The encoder changes, but playback capture and its mix fallback still belong to this session.
             stopLocked(keepAudio = true)
         }
         if (running) {
-            val trace = MainScreenFirstFrame.home(attempt, ticket, reuse = true)
-            trace?.log("home_reused", "homeDisplay=$displayId mapActive=${MapController.mapActive}")
-            caster?.traceFirstFrame(trace)
-            MapController.traceReusedFullscreen(trace)
-            // A new native engine needs the touch callback and source dimensions again.
-            if (independentFrameSink == null) installTouchListener()
-            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink, component?.packageName)
-            // 引擎重连会新建一个 encoder_size（初始值来自设置，可能是 2560x744）；
-            // 画面尺寸必须重新上报，否则 Rust 触摸坐标按 2560x744 缩放，D1/D2 上点不动。
-            if (independentFrameSink == null) {
-                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-                if (MapController.mapActive) MapController.refreshVideoSize()
+            val home = checkNotNull(caster)
+            val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = true)
+            if (component != null) {
+                home.rebindVideoEngine(engineToken, trace)
+            } else if (!MapController.rebindVideoEngine(home, engineToken, trace, current)) {
+                return "会话已停止，取消界面启动"
             }
+            trace?.log("home_reused", "homeDisplay=$displayId mapActive=${MapController.mapActive} canvas=${width}x$height")
+            // A new native engine also needs the touch callback again.
+            if (independentFrameSink == null) {
+                installTouchListener(engineToken)
+                main.post {
+                    if (current() && caster === home && !MapController.mapActive) CarHomeWindow.current?.refreshFrame()
+                }
+            }
+            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink, component?.packageName)
             scope.launch {
                 kotlinx.coroutines.delay(900)
-                if (!current()) return@launch
-                if (independentFrameSink == null) {
-                    runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-                    if (MapController.mapActive) MapController.refreshVideoSize()
-                }
+                MapController.refreshVideoSize(home, engineToken, current)
             }
             return "已经在跑（display=$displayId，已重新上报 ${width}x$height）"
         }
@@ -685,7 +684,7 @@ object CarUiCaster {
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
-                encoderMode = mode)
+                encoderMode = mode, engineToken = engineToken)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
             } catch (e: Exception) {
@@ -696,15 +695,13 @@ object CarUiCaster {
             }
             caster = next
             realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
-            encoderTargetFps = requested.fps
-            encoderTargetQuality = requested.quality
             plan = candidate
             width = candidate.width
             height = candidate.height
             break
         }
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
-        val trace = MainScreenFirstFrame.home(attempt, ticket, reuse = false)
+        val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
         HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
         val surface = c.encoderSurface ?: run {
@@ -759,9 +756,9 @@ object CarUiCaster {
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "首页启动已取消"
         }
-        if (independentFrameSink == null) installTouchListener()
         trace?.log("home_attached", "homeDisplay=$displayId canvas=${width}x$height")
         if (component == null) MapController.init(context, c)
+        if (independentFrameSink == null && current()) installTouchListener(engineToken)
 
         // 会话期 CPU 常醒 + 虚拟屏独立显示组：锁屏/息屏后车机 UI 仍保持 60fps，
         // 这是防冻结的关键，不能再删。
@@ -780,11 +777,7 @@ object CarUiCaster {
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
-            if (!current()) return@launch
-            if (independentFrameSink == null) {
-                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-                if (MapController.mapActive) MapController.refreshVideoSize()
-            }
+            MapController.refreshVideoSize(c, engineToken, current)
         }
         val msg = "启动 ok display=$displayId | ${width}x${height} | $encoder | bind=$bind | create=$created | launch=$launch"
         HyperCarRepo.log("CARUI: $msg")
@@ -856,7 +849,10 @@ object CarUiCaster {
     fun requestKeyFrame() {
         main.post {
             if (MapController.mapActive) MapController.requestKeyFrame()
-            else caster?.requestSyncFrame()
+            else {
+                caster?.requestSyncFrame()
+                CarHomeWindow.current?.refreshFrame()
+            }
         }
     }
 
@@ -898,19 +894,26 @@ object CarUiCaster {
      * Install the input callback for the currently owned display. Lifecycle changes
      * serialize listener installation with old-display teardown.
      */
-    private fun installTouchListener() {
+    private fun installTouchListener(engineToken: Long) {
         touchListener?.retire()
-        val next = CastTouchListener()
+        val next = CastTouchListener(engineToken, width, height)
         touchListener = next
         RustCoreBridge.setTouchListener(next)
     }
 
-    private class CastTouchListener : RustCoreBridge.TouchListener {
+    private class CastTouchListener(
+        private val engineToken: Long,
+        private val width: Int,
+        private val height: Int,
+    ) : RustCoreBridge.TouchListener {
         @Volatile private var retired = false
         private val gesture = CarTouchGesture()
 
-        override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, action: Int, pointers: IntArray) {
+        override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
+                                  action: Int, pointers: IntArray) {
+            if (retired || engineGeneration != engineToken) return
             val frame = CarTouchFrame.fromNative(action, pointers) ?: return
+            if (frame.masked != MotionEvent.ACTION_CANCEL && (canvasWidth != width || canvasHeight != height)) return
             val page = MapController.touchPageStamp()
             val grant = CarTouchGesture.Grant(engineGeneration, screenGrant, page)
             fun grantCurrent() = !retired && RustCoreBridge.nativeTouchGrantCurrent(engineGeneration, screenGrant)

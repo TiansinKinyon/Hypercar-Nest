@@ -17,17 +17,24 @@ object SpikeDisplay {
         return amStart(command).detail
     }
 
-    internal fun launcherCommand(displayId: Int, component: String, freeform: Boolean = false): String =
+    internal fun launcherCommand(
+        displayId: Int, component: String, freeform: Boolean = false, newFullscreenTask: Boolean = false,
+    ): String =
         "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
-            "-n ${shellQuote(component)} --display $displayId" + if (freeform) " --windowingMode 5" else ""
+            "-n ${shellQuote(component)} --display $displayId" + when {
+                newFullscreenTask -> " --windowingMode 1 -f 0x18000000"
+                freeform -> " --windowingMode 5"
+                else -> ""
+            }
 
     internal suspend fun amStartLauncherOnDisplay(
-        displayId: Int, component: String, freeform: Boolean = false, canStart: () -> Boolean = { true },
+        displayId: Int, component: String, freeform: Boolean = false,
+        newFullscreenTask: Boolean = false, canStart: () -> Boolean = { true },
         fullscreen: Boolean = false,
     ): LaunchResult {
-        require(!freeform || !fullscreen)
+        require(!fullscreen || (!freeform && !newFullscreenTask))
         val options = if (fullscreen) " --windowingMode 1" else ""
-        return amStart(launcherCommand(displayId, component, freeform) + options, canStart)
+        return amStart(launcherCommand(displayId, component, freeform, newFullscreenTask) + options, canStart)
     }
 
     private suspend fun amStart(command: String, canStart: () -> Boolean = { true }): LaunchResult {

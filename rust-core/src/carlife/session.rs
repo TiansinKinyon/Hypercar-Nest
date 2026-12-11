@@ -339,10 +339,12 @@ impl Session {
         // Audio lanes retain their format and playback during video reconfiguration.
         self.started || (self.is_system_plain() && self.encoder_epoch!=0)
     }
-    pub(super) fn request_reconfigure(&self) {
+    pub(super) fn request_reconfigure(&self) -> Option<u64> {
         if self.is_system_plain() && self.started && !self.native_canvas_status().is_some_and(NativeCanvas::awaiting_video) {
             self.reconfigure_request.notify_one();
+            return Some(self.encoder_epoch);
         }
+        None
     }
     fn native_canvas_status(&self) -> Option<NativeCanvas> {
         self.native_canvas.as_ref().map(|trial| *trial.borrow())
@@ -1598,20 +1600,20 @@ mod tests {
             let stop = DialStop::after_receiver_display();
             let mut deferred = DeferredSourceReopen::default();
             deferred.observe_round(false, Some(SourceReopen::NativeCanvas));
-            assert_eq!(deferred.take_ready(&stop), None);
+            assert_eq!(deferred.take_ready(&stop, true), None);
             deferred.observe_round(video_ready, None);
             if retired { stop.cancel(); }
             stop.initial_launch_finished();
-            assert_eq!(deferred.take_ready(&stop),
+            assert_eq!(deferred.take_ready(&stop, true),
                 (!video_ready && !retired).then_some(SourceReopen::NativeCanvas));
-            assert_eq!(deferred.take_ready(&stop), None);
+            assert_eq!(deferred.take_ready(&stop, true), None);
         }
     }
 
     #[test]
     fn configured_video_revokes_a_queued_source_reopen_ticket() {
         let stop = DialStop::after_receiver_display();
-        let ticket = stop.queue_reopen(false).unwrap();
+        let ticket = stop.queue_reopen(SourceReopen::Display).unwrap();
         let sync = watch::Sender::new(VideoSync::Waiting);
         stop.track_reopen_video(Some(&sync));
         assert!(stop.reopen_ticket_is_current(ticket));
@@ -1619,7 +1621,7 @@ mod tests {
         assert!(!stop.reopen_ticket_is_current(ticket));
         stop.retire_reopen_video();
         assert!(!stop.reopen_ticket_is_current(ticket));
-        let next = stop.queue_reopen(false).unwrap();
+        let next = stop.queue_reopen(SourceReopen::Display).unwrap();
         assert!(stop.reopen_ticket_is_current(next));
         stop.cancel();
         assert!(!stop.reopen_ticket_is_current(next));
@@ -2854,7 +2856,7 @@ mod system_plain_tests {
             let mut session=Session::new(cfg().dialect);
             session.receive(CMD_MD_INFO,&[],&cfg()).unwrap();session.receive(CMD_VERSION_MATCH_STATUS,&[8,1],&cfg()).unwrap();
             let state=Arc::new(Mutex::new(session));let (tx,mut rx)=mpsc::unbounded_channel();
-            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::new(DiagnosticPhase::default())));
+            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::new(DiagnosticPhase::default()),None));
             peer.write_all(&build_media_frame(init,0,&[8,128,247,2,16,1])).await.unwrap(); // 48000/mono
             if !tts { assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { active: true, .. }))); }
             assert!(matches!(tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap(),
@@ -3194,7 +3196,17 @@ mod system_plain_tests {
         cmd.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE,&init)).await.unwrap();
         assert_eq!(next_frame(&mut cmd).await.0,CMD_VIDEO_ENCODER_START);
         assert_eq!(next_frame(&mut cmd).await.0,0x18043);
+        // Discard the first reconfiguration's events before observing VIDEO EOF in isolation.
+        loop { match tokio::time::timeout(Duration::from_secs(2),events.recv()).await.unwrap().unwrap() {
+            CarLifeEvent::Handshake=>break,CarLifeEvent::SourceReset{..}=>panic!("video reconfiguration reset CMD"),_=>{}
+        }}
         drop(video_peer);
+        loop { match tokio::time::timeout(Duration::from_secs(2),events.recv()).await.unwrap().unwrap() {
+            CarLifeEvent::VideoTransportRetired=>break,
+            CarLifeEvent::SourceReset{..} | CarLifeEvent::AudioStop{..} | CarLifeEvent::NavigationReset=>
+                panic!("independent VIDEO EOF reset a separate lane"),
+            _=>{}
+        }}
         let _video_again=tokio::time::timeout(Duration::from_secs(2),video.accept()).await.unwrap().unwrap();
         assert_eq!(next_frame(&mut cmd).await.0,CMD_HU_FEATURE_CONFIG_RESPONSE,
             "a reconnected VIDEO lane must request a new encoder epoch over CMD");
