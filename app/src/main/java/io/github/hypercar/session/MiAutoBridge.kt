@@ -56,7 +56,9 @@ internal object MiAutoBridge {
     fun key(usage: Int): Boolean = active.get()?.key(usage) == true
     fun vehicleGps(fix: MiAutoVehicleGps) { active.get()?.vehicleGps(fix) }
     fun night(night: Boolean) { active.get()?.night(night) }
-    fun audioTaken(taken: Boolean) { active.get()?.audioTaken(taken) }
+    fun audioTaken(engine: Long, taken: Boolean) {
+        active.get()?.takeIf { it.engine == engine }?.audioTaken(taken)
+    }
     fun assistantRoutingChanged(packageName: String, enabled: Boolean) {
         active.get()?.takeIf { it.packageName == packageName }?.assistantRouting(enabled)
     }
@@ -104,14 +106,16 @@ internal object MiAutoBridge {
     internal data class Frame(val jpeg: ByteArray, val generation: Long, val sampledAt: Long)
 
     class Session(
-        private val context: Context, val packageName: String, private val engine: Long, private val current: () -> Boolean,
+        private val context: Context, val packageName: String, internal val engine: Long, private val current: () -> Boolean,
         private val openHc: Boolean,
     ) : ServiceConnection {
         private val uid = context.packageManager.getApplicationInfo(packageName, 0).uid
-        private val main = Handler(Looper.getMainLooper(), ::receive)
-        private val reply = Messenger(main)
+        private class Endpoint(val generation: Any, val service: Messenger, val reply: Messenger)
+        private val main = Handler(Looper.getMainLooper())
         private val ready = CompletableDeferred<Unit>()
-        @Volatile private var remote: Messenger? = null
+        private val retryBinding = Runnable { bind() }
+        private val attachDeadline = Runnable { recoverUnattachedBinding() }
+        @Volatile private var remote: Endpoint? = null
         @Volatile private var attached = false
         @Volatile private var bound = false
         @Volatile private var closed = false
@@ -147,14 +151,36 @@ internal object MiAutoBridge {
         fun linkedCall() = (call ?: miAutoReportedCall).takeIf { linkedToPhone }
 
         suspend fun open() {
-            val intent = Intent().setComponent(ComponentName(packageName, if (openHc) OpenHcSource.BRIDGE_SERVICE else Wire.SERVICE))
-            bound = runCatching { context.bindService(intent, this, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
+            bind()
             if (bound) withTimeoutOrNull(1200) { ready.await() }
         }
 
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        @Synchronized private fun bind() {
+            if (bound || closed || active.get() !== this || !current()) return
+            val intent = Intent().setComponent(ComponentName(packageName, if (openHc) OpenHcSource.BRIDGE_SERVICE else Wire.SERVICE))
+            bound = runCatching { context.bindService(intent, this, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
+            if (bound) main.postDelayed(attachDeadline, 8_000L) else scheduleRebind()
+        }
+
+        @Synchronized private fun recoverUnattachedBinding() {
+            if (closed || attached || !bound || active.get() !== this || !current()) return
+            HyperCarRepo.log("CARUI: projection bridge handshake timed out package=$packageName")
+            unbind()
+            reset()
+            scheduleRebind()
+        }
+
+        private fun scheduleRebind() {
+            main.removeCallbacks(retryBinding)
+            if (!closed && current()) main.postDelayed(retryBinding, 3_000L)
+        }
+
+        @Synchronized override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             if (closed || active.get() !== this || !current()) return
-            remote = Messenger(binder)
+            reset()
+            val generation = Any()
+            val handler = Handler(main.looper) { receive(generation, it) }
+            remote = Endpoint(generation, Messenger(binder), Messenger(handler))
             var flags = Wire.CAP_RETURN_TO_CAR
             if (openHc) {
                 flags = flags or Wire.CAP_OPENHC_STATUS
@@ -167,43 +193,62 @@ internal object MiAutoBridge {
             sendRaw(Wire.ATTACH, Wire.VERSION, flags)
         }
 
-        override fun onServiceDisconnected(name: ComponentName) { reset() }
-        override fun onBindingDied(name: ComponentName) { close() }
+        @Synchronized override fun onServiceDisconnected(name: ComponentName) {
+            reset()
+            if (bound && !closed && current()) {
+                main.removeCallbacks(attachDeadline)
+                main.postDelayed(attachDeadline, 8_000L)
+            }
+        }
+        @Synchronized override fun onBindingDied(name: ComponentName) {
+            if (closed) return
+            unbind()
+            reset()
+            scheduleRebind()
+        }
         override fun onNullBinding(name: ComponentName) { close() }
 
         private fun reset() {
             attached = false
             remote = null
-            music = null
-            call = null
             updateCarLink(false)
             openHcKeysReady = null
             recording = false
             micStarted = false
-            HudSourceWrites.publish { cue = null; image = null }
         }
 
-        fun close() {
+        @Synchronized fun close() {
             if (closed) return
             closed = true
             active.compareAndSet(this, null)
             sendRaw(Wire.DETACH)
-            if (bound) runCatching { context.unbindService(this) }
+            main.removeCallbacks(retryBinding)
+            unbind()
             reset()
             ready.complete(Unit)
         }
 
-        private fun receive(msg: Message): Boolean {
-            if (msg.sendingUid != uid || closed || active.get() !== this || !current() || remote == null) return true
+        private fun unbind() {
+            main.removeCallbacks(attachDeadline)
+            if (!bound) return
+            bound = false
+            runCatching { context.unbindService(this) }
+        }
+
+        private fun receive(generation: Any, msg: Message): Boolean {
+            if (msg.sendingUid != uid || closed || active.get() !== this || !current() ||
+                remote?.generation !== generation) return true
             if (msg.what == Wire.READY && msg.arg1 == Wire.VERSION) {
                 attached = true
+                main.removeCallbacks(attachDeadline)
                 night?.let { send(Wire.NIGHT, if (it) 1 else 0) }
-                audioTaken?.let { send(Wire.AUDIO_TAKE, if (it) 1 else 0) }
+                HyperCarRepo.withReceiverAudioState(engine, ::audioTaken)
                 if (!openHc) assistantRouting(CarAudioCapture.capturesAssistant(packageName))
                 ready.complete(Unit)
                 return true
             }
             if (!connected) return true
+            if (msg.what != Wire.LINK && !linkedToPhone) return true
             when (msg.what) {
                 Wire.NAVIGATION -> HudSourceWrites.publish {
                     if (!connected) return@publish
@@ -357,6 +402,13 @@ internal object MiAutoBridge {
         @Synchronized private fun updateCarLink(connected: Boolean) {
             linked = connected
             if (!connected) {
+                val wasPlaying = music?.status == 1
+                music = null
+                call = null
+                if (wasPlaying && !closed && active.get() === this && current()) {
+                    HyperCarRepo.notifyMediaPlayback(engine, false)
+                }
+                HudSourceWrites.publish { cue = null; image = null }
                 miAutoPhoneFlags = null
                 miAutoReportedCall = null
                 miAutoFocus = emptyMap()
@@ -460,9 +512,9 @@ internal object MiAutoBridge {
 
         private fun send(what: Int, arg: Int) = connected && sendRaw(what, arg)
         private fun sendRaw(what: Int, arg: Int = 0, arg2: Int = 0, data: Bundle = Bundle()): Boolean {
-            val service = remote ?: return false
-            val message = Message.obtain(null, what, arg, arg2).apply { replyTo = reply; this.data = data }
-            return runCatching { service.send(message); true }.getOrDefault(false)
+            val endpoint = remote ?: return false
+            val message = Message.obtain(null, what, arg, arg2).apply { replyTo = endpoint.reply; this.data = data }
+            return runCatching { endpoint.service.send(message); true }.getOrDefault(false)
         }
 
         private fun readMusic(data: Bundle): Iap2NowPlaying {

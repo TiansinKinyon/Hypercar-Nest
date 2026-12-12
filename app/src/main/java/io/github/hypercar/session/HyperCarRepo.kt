@@ -415,11 +415,12 @@ object HyperCarRepo {
                         if (cause != "open") mediaSummaryWrites.trySend(Unit)
                     }
                     override fun onReceiverAudioTake(taken: Boolean) {
-                        val ticket = engineCallbacks.receiverAudioTake(callbackOwner, taken) ?: return
+                        val ticket = engineCallbacks.receiverAudioTake(callbackOwner, taken)
                         if (receiverBridgeActive) {
-                            MiAutoBridge.audioTaken(taken)
+                            withReceiverAudioState(callbackOwner) { MiAutoBridge.audioTaken(callbackOwner, it) }
                             return
                         }
+                        if (ticket == null) return
                         appContext()?.let { context ->
                             MusicBridge.onReceiverAudioTake(context, ticket) {
                                 sessionLive.get() && connectionAttemptId == attempt &&
@@ -511,6 +512,9 @@ object HyperCarRepo {
     @Volatile private var sessionProfile: HeadUnitProfile? = null
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
     internal fun supportsReceiverAudio(): Boolean = headUnitProfile.airplayAudioEnabled
+
+    internal fun withReceiverAudioState(owner: Long, action: (Boolean) -> Unit) =
+        engineCallbacks.withReceiverAudioState(owner, action)
     private val headUnitProfile: HeadUnitProfile
         get() = sessionProfile ?: HeadUnitProfiles.current().withSelectedCaffCompatibility()
 

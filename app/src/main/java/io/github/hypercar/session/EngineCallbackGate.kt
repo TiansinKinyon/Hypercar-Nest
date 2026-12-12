@@ -35,6 +35,10 @@ internal class EngineCallbackGate {
         (if (taken) AudioTake() else null).also { take = it }
     }
 
+    fun withReceiverAudioState(engine: Long, action: (Boolean) -> Unit) = synchronized(audioLock) {
+        if (isCurrent(engine)) action(take != null)
+    }
+
     /** Ordered with Take receipt, even before its music-thread callback runs. */
     fun requestPlayback(engine: Long, enqueue: () -> Boolean): Boolean = synchronized(audioLock) {
         if (!isCurrent(engine) || !enqueue()) return false

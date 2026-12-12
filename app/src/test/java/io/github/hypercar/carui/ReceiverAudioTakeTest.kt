@@ -13,6 +13,18 @@ class ReceiverAudioTakeTest {
     private var sessionGeneration = 1L
     private val paused = mutableListOf<String>()
 
+    @Test fun bridgeCanReplayTakeAndReleaseWithoutAcceptingARetiredEngine() {
+        val received = mutableListOf<Boolean>()
+        engines.receiverAudioTake(owner, true)
+        engines.withReceiverAudioState(owner) { received += it }
+        engines.receiverAudioTake(owner, false)
+        engines.withReceiverAudioState(owner) { received += it }
+        val next = engines.begin()
+        engines.withReceiverAudioState(owner) { received += it }
+        engines.withReceiverAudioState(next) { received += it }
+        assertEquals(listOf(true, false, false), received)
+    }
+
     @Test fun samePlayerTokenOnReinviteRejectsOldPlayingAndAcceptsNewCardPlayOnce() {
         val requests = mutableListOf<Long>()
         fun callback(engine: Long): (Int) -> Unit {
