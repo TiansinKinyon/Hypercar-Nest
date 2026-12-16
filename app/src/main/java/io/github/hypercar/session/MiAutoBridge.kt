@@ -334,6 +334,7 @@ internal object MiAutoBridge {
                     val assistant = linkedToPhone && msg.arg1 and Wire.OPENHC_ASSISTANT_ACTIVE != 0
                     if (openHcAssistantActive != assistant) {
                         openHcAssistantActive = assistant
+                        syncAssistantMic()
                         if (assistant) HyperCarRepo.requestPlaybackAudio(engine)
                         HyperCarRepo.log("OPENHC-VOICE: assistant active=$assistant")
                     }
@@ -415,10 +416,10 @@ internal object MiAutoBridge {
         // The recorder and its purpose arrive independently. Request a state, never
         // toggle: a steering-wheel key may already have opened the same capture.
         @Synchronized private fun syncAssistantMic() {
-            if (openHc) return
             val flags = miAutoPhoneFlags ?: 0
             // Some ICCOA versions report voice=false even during assistant dictation.
-            val assistantRecorder = flags and Wire.MIAUTO_RECORDING_ASSISTANT != 0 ||
+            val assistantRecorder = if (openHc) openHcAssistantActive && !callAudioActive
+                else flags and Wire.MIAUTO_RECORDING_ASSISTANT != 0 ||
                 (flags and Wire.MIAUTO_RECORDING_CALL != 0 &&
                     flags and Wire.MIAUTO_ASSISTANT_ACTIVE != 0)
             val wanted = linkedToPhone && recording && assistantRecorder &&
@@ -426,7 +427,8 @@ internal object MiAutoBridge {
             if (wanted == assistantMicRequested) return
             val queued = RustCoreBridge.nativeMiAutoAssistantMic(audioToken, wanted)
             if (queued || !wanted) assistantMicRequested = wanted
-            HyperCarRepo.log("MIAUTO-MIC: car capture requested=$wanted queued=$queued")
+            val source = if (openHc) "OPENHC" else "MIAUTO"
+            HyperCarRepo.log("$source-MIC: car capture requested=$wanted queued=$queued")
         }
 
         @Synchronized private fun updateCarLink(connected: Boolean) {
