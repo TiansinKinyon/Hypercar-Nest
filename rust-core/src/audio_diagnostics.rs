@@ -499,11 +499,20 @@ impl Drop for D4Trace {
 #[derive(Debug)]
 pub(crate) struct RtpPosition {
     written:AtomicU64,
+    pub(crate) box_sync: std::sync::OnceLock<Mutex<Option<BoxSync>>>,
     receiver:Mutex<Option<(u64,u64,crate::audio_clock::ReceiverReading)>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoxSync {
+    pub generation: u64,
+    pub rtp: u32,
+    pub ntp_ns: u64,
+    pub sent: bool,
+}
+
 impl Default for RtpPosition {
-    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),receiver:Mutex::new(None)} }
+    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),box_sync:Default::default(),receiver:Mutex::new(None)} }
 }
 
 impl RtpPosition {
@@ -533,6 +542,8 @@ pub(crate) struct FeedbackSource {
 }
 
 pub(crate) struct FeedbackSnapshot {
+    pub(crate) screen_owned: Option<bool>,
+    box_sync: Option<BoxSync>,
     source: FeedbackSource,
     losses: u64,
     written_rtp: Option<u32>,
@@ -553,8 +564,12 @@ impl FeedbackSource {
     }
 
     fn snapshot_at(&self, losses: u64, write_generation: Option<u64>, buffered_recovery_owned: Option<bool>) -> FeedbackSnapshot {
-        let written_rtp = write_generation.and_then(|generation| self.position.upgrade()?.read(generation));
-        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos(), buffered_recovery_owned }
+        let position = self.position.upgrade();
+        let written_rtp = write_generation.and_then(|generation| position.as_ref()?.read(generation));
+        let box_sync = position.as_ref().and_then(|p| p.box_sync.get())
+            .and_then(|sync| *sync.lock()).filter(|sync| sync.generation == losses);
+        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos(), buffered_recovery_owned,
+            box_sync, screen_owned: None }
     }
 }
 
@@ -581,6 +596,7 @@ struct BufferedFeedbackSample {
 
 #[derive(Default)]
 pub(crate) struct FeedbackTrace {
+    box_sync: Option<(BoxSync, Option<bool>, Option<bool>)>,
     layout: String,
     repeats: u64,
     clock_target: Option<(ClockTarget, u64)>,
@@ -610,7 +626,7 @@ struct SampleClock {
 
 impl SampleClock {
     fn estimate(&mut self, stream: &Value, nominal_rate: u32) -> Option<(f64, i128)> {
-        let sample = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+        let sample = feedback_sample_time(stream)?;
         let raw_ns = u64::try_from(stream.get("timestampRawNs")?.as_int()?).ok().filter(|n| *n != 0)?;
         let Some((previous_sample, previous_ns)) = self.previous else {
             self.reset(sample, raw_ns);
@@ -675,6 +691,8 @@ impl FeedbackTrace {
         });
         // Keep borrowed snapshots out of the generic audio clock diagnostics.
         let matching = matching.filter(|(before, _)| before.buffered_recovery_owned != Some(false));
+        self.box_sync = matching.as_ref().and_then(|(before, after)|
+            Some((after.box_sync?, before.screen_owned, after.screen_owned)));
         self.feedback_sink=matching.as_ref().map(|(before,_)| (before.source.target,before.losses,before.source.position.clone(),before.mono_ns));
         self.set_clock_target(matching.as_ref().and_then(|(before, _)| {
             before.source.high_accuracy.then_some((before.source.target, before.losses))
@@ -695,7 +713,7 @@ impl FeedbackTrace {
         if feedback_rate(stream).is_some_and(|reported| !(0.95 * rate..=1.05 * rate).contains(&reported)) {
             return None;
         }
-        let sample_time = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+        let sample_time = feedback_sample_time(stream)?;
         let after = BufferedFeedbackSample { window, cseq, sample_time };
         let before = self.buffered_previous.replace(after)?;
         let after = self.buffered_previous.as_ref()?;
@@ -733,7 +751,7 @@ impl FeedbackTrace {
         let mut buffered_return = None;
         if body.is_empty() { layout.push_str("empty_body"); }
         else if body.len() > 65536 { layout.push_str("body_over_64KiB"); }
-        else if let Ok(plist) = bplist::parse(body) {
+        else if let Ok(plist) = bplist::parse_rtsp(body) {
             if let Some(streams) = plist.get("streams").and_then(Value::as_array) {
                 buffered_return = self.observe_buffered_return(rtsp, cseq, streams);
                 if let Some((target,generation,position,request_ns))=&self.feedback_sink {
@@ -741,7 +759,7 @@ impl FeedbackTrace {
                         if let Some(stream)=unique_stream(streams,*target) {
                             let rate=feedback_rate(stream);
                             if rate.is_none_or(|rate| (0.95*f64::from(target.rate)..=1.05*f64::from(target.rate)).contains(&rate)) {
-                                if let (Some(position),Some(sample))=(position.upgrade(),stream.get("sampleTime").and_then(Value::as_int).and_then(|v|u32::try_from(v).ok())) {
+                                if let (Some(position),Some(sample))=(position.upgrade(),feedback_sample_time(stream)) {
                                     // Feedback processing runs on the control worker, never the media pump.
                                     let mut latest=position.receiver.lock();
                                     if latest.as_ref().is_none_or(|(old_generation,old_request,_)| *old_generation<*generation || *old_generation==*generation && *old_request<*request_ns) {
@@ -764,7 +782,7 @@ impl FeedbackTrace {
                     if feedback_rate(stream).is_some_and(|rate_field| !(0.95 * rate..=1.05 * rate).contains(&rate_field)) {
                         return None;
                     }
-                    let received = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+                    let received = feedback_sample_time(stream)?;
                     let before_delta = sent_before.written.wrapping_sub(received) as i32;
                     let after_delta = sent_after.written.wrapping_sub(received) as i32;
                     if [before_delta, after_delta].contains(&i32::MIN) { return None; }
@@ -795,7 +813,7 @@ impl FeedbackTrace {
                         layout.push(if number.is_some() { '+' } else { '-' });
                         row.push_str(&format!(" {field}={}", number.as_deref().unwrap_or("NA")));
                     }
-                    let sample = stream.get("sampleTime").and_then(Value::as_int).and_then(|n| u32::try_from(n).ok());
+                    let sample = feedback_sample_time(stream);
                     let (progress, delta) = match (id, sample) {
                         // Use the sender- and grant-bound comparison for the ID9 experiment.
                         // The wire ID in a raw feedback row can be reused by a replacement.
@@ -829,6 +847,10 @@ impl FeedbackTrace {
                     if let Some((_, before, after, ahead_before, ahead_after)) = comparison.filter(|(target, ..)|
                         kind == target.stream_type && id == Some(target.stream_id)) {
                         layout.push_str(" rtp_comparison");
+                        if let Some((sync, screen_before, screen_after)) = self.box_sync {
+                            row.push_str(&format!(" boxSyncRtp={} boxSyncNtpNs={} boxSyncSent={} audioGeneration={} screenPhoneBefore={screen_before:?} screenPhoneAfter={screen_after:?}",
+                                sync.rtp, sync.ntp_ns, sync.sent, sync.generation));
+                        }
                         row.push_str(&format!(" beforeQueueMonoNs={} afterObservationMonoNs={} writtenRtpBeforeQueue={} writtenRtpAfterObservation={} writtenAheadFramesBeforeQueue={ahead_before} writtenAheadFramesAfterObservation={ahead_after}",
                             before.mono_ns, after.mono_ns, before.written, after.written));
                     }
@@ -877,6 +899,10 @@ fn feedback_rate_value(stream: &Value) -> Option<&Value> {
     ["sr", "sampleRate"].into_iter().filter_map(|key| stream.get(key)).find(|value| rate_number(value).is_some())
 }
 
+fn feedback_sample_time(stream: &Value) -> Option<u32> {
+    u32::try_from(stream.get("sampleTime")?.as_exact_int()?).ok()
+}
+
 fn feedback_rate(stream: &Value) -> Option<f64> {
     feedback_rate_value(stream).and_then(rate_number)
 }
@@ -884,6 +910,26 @@ fn feedback_rate(stream: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_compat_sample_time_accepts_integral_real_only_in_rtp_range() {
+        let position = Arc::new(RtpPosition::default());
+        let source = FeedbackSource {target:ClockTarget {rtsp:7,stream_id:42,stream_type:100,rate:48_000},
+            high_accuracy:false,position:Arc::downgrade(&position),port_refusal:None};
+        let mut trace = FeedbackTrace::default();
+        for (n, value) in [48000.0, 1.5, -1.0, 4294967296.0, f64::INFINITY, f64::NAN].into_iter().enumerate() {
+            let mut before = source.snapshot(0);
+            before.mono_ns = 10 + n as u64;
+            let mut after = source.snapshot(0);
+            after.mono_ns = before.mono_ns + 1;
+            trace.set_observation_snapshots(Some(before), Some(after));
+            let row = Value::dict(vec![("type",Value::int(100)), ("streamConnectionID",Value::int(42)),
+                ("sampleTime",Value::Real(value)), ("sr",Value::int(48000))]);
+            let body = bplist::encode(&Value::dict(vec![("streams",Value::array(vec![row]))]));
+            trace.observe(7, Some(n as i32), &body);
+            assert_eq!(position.receiver_reading(0).map(|r|r.sample), Some(48000), "{value}");
+        }
+    }
 
     #[test]
     fn receiver_clock_only_accepts_unique_scoped_feedback_in_request_order() {
@@ -1241,6 +1287,38 @@ mod tests {
         };
         assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), observed).await.unwrap(),
             [(Some(owner_generation), 1), (Some(owner_generation), 2)]);
+    }
+
+    #[test]
+    fn box_sync_matches_only_the_same_sender_and_audio_grant() {
+        let position = Arc::new(RtpPosition::default());
+        let source = FeedbackSource { target: ClockTarget { rtsp: 9, stream_id: 42, stream_type: 102, rate: 48_000 },
+            high_accuracy: false, position: Arc::downgrade(&position), port_refusal: None };
+        let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("streamConnectionID", Value::int(42)),
+            ("sr", Value::int(48_000)), ("sampleTime", Value::int(18720)),
+        ])]))]));
+        position.record(7, 48000);
+        assert!(source.snapshot(7).box_sync.is_none());
+        position.box_sync.get_or_init(|| Mutex::new(Some(BoxSync {
+            generation: 7, rtp: 47000, ntp_ns: 1234, sent: true,
+        })));
+        let mut trace = FeedbackTrace::default();
+        let mut before = source.snapshot(7);
+        before.screen_owned = Some(false);
+        let mut after = source.snapshot(7);
+        after.screen_owned = Some(true);
+        trace.set_observation_snapshots(Some(before), Some(after));
+        let line = trace.observe(9, Some(1), &body).unwrap();
+        assert!(line.contains("boxSyncRtp=47000 boxSyncNtpNs=1234 boxSyncSent=true"), "{line}");
+        assert!(line.contains("screenPhoneBefore=Some(false) screenPhoneAfter=Some(true)"));
+        let replacement = Arc::new(RtpPosition::default());
+        replacement.record(7, 96000);
+        let next = FeedbackSource { position: Arc::downgrade(&replacement), ..source.clone() };
+        trace.set_observation_snapshots(Some(source.snapshot(7)), Some(next.snapshot(7)));
+        assert!(trace.box_sync.is_none());
+        position.record(8, 120000);
+        assert!(source.snapshot(8).box_sync.is_none());
     }
 
     #[test]

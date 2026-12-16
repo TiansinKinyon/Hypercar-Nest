@@ -8,7 +8,6 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,11 +20,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -34,15 +38,10 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,8 +60,14 @@ import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,10 +107,10 @@ import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.HyperCarBackground
 import io.github.hypercar.ui.theme.HyperCarTheme
 import io.github.hypercar.ui.theme.MintGreen
-import io.github.hypercar.ui.theme.SurfaceInset
-import io.github.hypercar.ui.theme.SurfaceNavBar
-import io.github.hypercar.update.UpdateCenter
-import io.github.hypercar.update.UpdateUiState
+import io.github.hypercar.ui.components.GlassLighting
+import io.github.hypercar.ui.components.LiquidGlassNavBar
+import io.github.hypercar.ui.components.LiquidGlassNavItem
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import io.github.hypercar.ui.theme.TextSecondary
@@ -293,7 +298,8 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     // 从系统设置页返回（用户手动开权限/自启动/电池）后刷新清单
     val lifecycleOwner = LocalLifecycleOwner.current
     var startup by remember { mutableStateOf(StartupRequirements.read(context)) }
-    LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value) {
+    val shizukuState by io.github.hypercar.shizuku.ShizukuTools.status.collectAsStateWithLifecycle()
+    LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value, shizukuState) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 startup = withContext(Dispatchers.IO) { StartupRequirements.read(context) }
@@ -312,6 +318,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                io.github.hypercar.shizuku.ShizukuTools.refresh(context)
                 permVersion++
                 resumedOnce = true
             }
@@ -346,161 +353,110 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         if (perms.isNotEmpty()) permissionLauncher.launch(perms)
     }
 
-    // ---- 自动更新：启动时按 6 小时节流检查一次；有新版弹一次（可"稍后"）----
-    val updateState by UpdateCenter.state.collectAsStateWithLifecycle()
-    var updateDialogClosed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (UpdateCenter.shouldAutoCheck(context)) UpdateCenter.check(context)
-    }
-    val newRelease = (updateState as? UpdateUiState.Available)?.info
-    if (newRelease != null && !updateDialogClosed &&
-        !UpdateCenter.isDismissed(context, newRelease.tag)
-    ) {
-        AlertDialog(
-            onDismissRequest = { updateDialogClosed = true },
-            containerColor = SurfaceInset,
-            title = {
-                Text(
-                    text = stringResource(R.string.phone_new_version_available, newRelease.version),
-                    color = TextPrimary,
-                )
-            },
-            text = {
-                Text(
-                    text = buildString {
-                        append(stringResource(R.string.phone_installed_version, UpdateCenter.currentVersion))
-                        if (newRelease.notes.isNotBlank()) {
-                            append("\n\n")
-                            append(newRelease.notes.take(600))
-                        }
-                    },
-                    color = TextSecondary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    val url = newRelease.apkUrl ?: newRelease.pageUrl
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }) { Text(stringResource(R.string.phone_download), color = ElectricCyan) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    UpdateCenter.dismiss(context, newRelease.tag)
-                }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
-            },
-        )
-    }
+    UpdateDialogs()
 
-    Scaffold(
-        containerColor = DeepSpace,
-        topBar = { StatusStrip(link = currentLink) },
-        bottomBar = {
-            NavigationBar(
-                containerColor = SurfaceNavBar,
-                tonalElevation = 0.dp,
-            ) {
-                tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = tabIndex == index,
-                        onClick = { tabIndex = index },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = stringResource(tab.title),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(tab.title),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = ElectricCyan,
-                            selectedTextColor = ElectricCyan,
-                            unselectedIconColor = TextSecondary,
-                            unselectedTextColor = TextSecondary,
-                            indicatorColor = ElectricCyan.copy(alpha = 0.14f),
-                        ),
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
+    val navItems = tabs.map { tab ->
+        LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
+    }
+    val backdropLayer = rememberGraphicsLayer()
+    var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
+
+    Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .onGloballyPositioned { coords -> backdropOriginInRoot = coords.positionInRoot() }
+                .drawWithContent {
+                    backdropLayer.record { this@drawWithContent.drawContent() }
+                    drawLayer(backdropLayer)
+                },
         ) {
             HyperCarBackground()
-            Crossfade(
-                targetState = current,
-                animationSpec = tween(300),
-                label = "tab-crossfade",
-            ) { tab ->
-                when (tab) {
-                    AppTab.Home -> if (showingYadea) {
-                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
-                    } else HomeScreen(
-                        startup = startup,
-                        onRefreshSetup = { permVersion++ },
-                        snapshot = snapshot,
-                        onStart = onStart,
-                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
-                            ?.let { offer -> { offer.choose(systemPrompt) } },
-                        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
-                        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
-                        onRequestDegradedPermission = {
-                            permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
-                        },
-                        permissions = permissions,
-                        locationServiceOn = locationServiceOn,
-                        onRequestPermission = { requestGroup(it) },
-                        onRequestAllPermissions = {
-                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
-                            if (all.isNotEmpty()) permissionLauncher.launch(all)
-                        },
-                        onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
-                        onBatteryOptimization = {
-                            AppPermissions.requestIgnoreBatteryOptimizations(context)
-                        },
-                        onAutostart = {
-                            if (!AppPermissions.openAutostartSettings(context)) {
-                                AppPermissions.openAppDetails(context)
+            GlassLighting {
+                CompositionLocalProvider(LocalFloatingNavBarClearance provides navBarClearance) {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+                        topBar = { StatusStrip(link = currentLink) },
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            Crossfade(
+                                targetState = current,
+                                animationSpec = tween(300),
+                                label = "tab-crossfade",
+                            ) { tab ->
+                                when (tab) {
+                                    AppTab.Home -> if (showingYadea) {
+                                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
+                                    } else HomeScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        snapshot = snapshot,
+                                        onStart = onStart,
+                                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+                                            ?.let { offer -> { offer.choose(systemPrompt) } },
+                                        onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
+                                        onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
+                                        onRequestDegradedPermission = {
+                                            permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
+                                        },
+                                        permissions = permissions,
+                                        locationServiceOn = locationServiceOn,
+                                        onRequestPermission = { requestGroup(it) },
+                                        onRequestAllPermissions = {
+                                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
+                                            if (all.isNotEmpty()) permissionLauncher.launch(all)
+                                        },
+                                        onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
+                                        onBatteryOptimization = {
+                                            AppPermissions.requestIgnoreBatteryOptimizations(context)
+                                        },
+                                        onAutostart = {
+                                            if (!AppPermissions.openAutostartSettings(context)) {
+                                                AppPermissions.openAppDetails(context)
+                                            }
+                                        },
+                                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                    )
+
+                                    AppTab.Settings -> SettingsScreen(
+                                        startup = startup,
+                                        onRefreshSetup = { permVersion++ },
+                                        linkConnected = projectionBusy,
+                                    )
+
+                                    AppTab.Diagnostics -> DiagnosticsScreen(
+                                        logs = snapshot.recentLogs,
+                                        lastLogId = snapshot.lastLogId,
+                                        recording = snapshot.logRecording,
+                                        lastExportPath = snapshot.lastExportPath,
+                                        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
+                                        onClearLogs = { HyperCarRepo.clearLogs() },
+                                        onExport = { HyperCarRepo.exportLogs() },
+                                    )
+
+                                    AppTab.About -> AboutScreen()
+                                }
                             }
-                        },
-                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
-                    )
-
-                    AppTab.Settings -> SettingsScreen(
-                            startup = startup,
-                            onRefreshSetup = { permVersion++ },
-                            linkConnected = projectionBusy,
-                    )
-
-                    AppTab.Diagnostics -> DiagnosticsScreen(
-                        logs = snapshot.recentLogs,
-                        recording = snapshot.logRecording,
-                        lastExportPath = snapshot.lastExportPath,
-                        onToggleRecording = { HyperCarRepo.setLogRecording(it) },
-                        onClearLogs = { HyperCarRepo.clearLogs() },
-                        onExport = { HyperCarRepo.exportLogs() },
-                    )
-
-                    AppTab.About -> AboutScreen()
+                        }
+                    }
                 }
             }
         }
+        LiquidGlassNavBar(
+            items = navItems,
+            selectedIndex = tabIndex,
+            onSelect = { tabIndex = it },
+            backdropLayer = backdropLayer,
+            backdropOriginInRoot = backdropOriginInRoot,
+            projectionBusy = projectionBusy,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }
 
@@ -511,7 +467,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
 private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
     val dotColor = when (link) {
         is LinkState.Connected -> MintGreen
-        is LinkState.Negotiating -> ElectricCyan
+        is LinkState.Negotiating -> if (link.mfiRejected) CoralError else ElectricCyan
         is LinkState.Failed -> CoralError
         is LinkState.Stopping -> AmberWarning
         is LinkState.Idle -> TextSecondary
@@ -520,7 +476,7 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
         ?.uppercase()
         ?.take(4)
         ?: when (link) {
-            is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
+            is LinkState.Negotiating -> stringResource(if (link.mfiRejected) R.string.phone_mfi_failed else R.string.phone_negotiating)
             is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
             is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
             else -> stringResource(R.string.phone_standby)
@@ -529,7 +485,7 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(DeepSpace)
+            .background(DeepSpace.copy(alpha = 0.24f))
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

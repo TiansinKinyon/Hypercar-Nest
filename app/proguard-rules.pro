@@ -38,4 +38,9 @@
 # invalid direct field read. Preserve optimization elsewhere in the app.
 -keepclassmembers,allowobfuscation class io.github.hypercar.session.HyperCarRepo {
     java.lang.Object runConnect(...);
+    java.lang.Object runConnect$runActivationLoop(...);
 }
+
+# BC discovers the public key converters for X509Certificate.getPublicKey by name.
+-keep class org.bouncycastle.jcajce.provider.asymmetric.EC$Mappings { public <init>(); }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.RSA$Mappings { public <init>(); }

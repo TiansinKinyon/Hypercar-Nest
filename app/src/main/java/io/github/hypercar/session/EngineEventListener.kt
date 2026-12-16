@@ -10,6 +10,9 @@ internal class EngineEventListener(
 ) : RustCoreBridge.EventListener {
     private val ignoredStates = java.util.concurrent.atomic.AtomicInteger()
     private fun deliver(action: () -> Unit) { gate.deliver(owner, action) }
+    override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
+        if (gate.projectionOwner.value == owner) target.onM2ProAudio(tts, rate, channels, pcm)
+    }
     override fun onState(state: String, detail: String) {
         if (state == "call_audio_stopping") {
             target.onState(state, detail) // Read-only endpoint diagnostics carry their own token and offer.
@@ -35,6 +38,7 @@ internal class EngineEventListener(
     override fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) =
         target.onEventChannel(rtsp, uptime, cause, videoTcp)
     override fun onCarWithNavigation(token: Long, json: String) = deliver { target.onCarWithNavigation(token, json) }
+    override fun onCarLifeMedia(json: String) = deliver { target.onCarLifeMedia(json) }
     override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) =
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }
@@ -71,9 +75,12 @@ internal class EngineEventListener(
     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) =
         deliver { target.onIap2Start(id, deviceId, deviceName, profileId) }
     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
-        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+        receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
         var accepted = false
-        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel) }
+        deliver {
+            accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration)
+        }
         return accepted
     }
     override fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =

@@ -26,6 +26,9 @@ object RustCoreBridge {
      * 保证不走手机流量；返回 Linux FD（已 detach），失败返回 -1。
      */
     interface SocketProvider {
+        fun pairingRecoveryPending(): Boolean = false
+        fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
+        fun pairingRecoveryBluetooth(): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */
         fun openUdpFd(host: String, port: Int): Int
@@ -46,6 +49,7 @@ object RustCoreBridge {
         fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
+        fun onCarLifeMedia(json: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -62,6 +66,8 @@ object RustCoreBridge {
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
         fun onReceiverAudioTake(taken: Boolean) {}
+        /** CarWith PCM16. An empty buffer clears the lane, except channels=1 drains TTS. */
+        fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {}
         /** Voice button routed to the phone assistant only for the self-rendered source. */
         fun onVoiceAssistant() {}
         /** Authenticated type107 PCM16 mono, scoped to one capture; empty/end closes its pipe. */
@@ -81,8 +87,10 @@ object RustCoreBridge {
             io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
-            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true): Boolean =
-            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true,
+            standalone: Boolean = false, replyGeneration: Long = -1L): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration)
         fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
             io.github.hypercar.navigation.HudSourceWrites.acquireIfCurrent {
                 io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
@@ -254,6 +262,7 @@ object RustCoreBridge {
 
     /** UID-isolated navigation utterances, independent from continuous media PCM. */
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
+    external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
     external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean

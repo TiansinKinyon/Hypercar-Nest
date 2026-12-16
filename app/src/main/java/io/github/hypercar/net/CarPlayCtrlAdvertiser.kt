@@ -23,7 +23,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -58,6 +57,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     /** Diagnostic-only callback under the advertiser monitor; must not do I/O. */
     private val onCtrlEpochChanged: () -> Unit = {},
     requireNetworkProof: Boolean = false,
+    expireUnconfirmed: Boolean = false,
     private val verifiedBluetoothMacProvider: ((String?) -> String)? = null,
     private val invitationNetworkCurrent: ((Network) -> Boolean)? = null,
     private val activeProjectionEngine: (() -> Long?)? = null,
@@ -222,6 +222,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val invites = CtrlInvitationInbox<Network, InetAddress, CtrlInvitation<Network>>(
         SystemClock::elapsedRealtime, valueIsCurrent = { it.isOn(it.network) },
         publishWhileCurrent = { invite, commit -> invite.receiverTicket?.let { receiverEpoch.runIfCurrent(it, commit) } },
+        expireUnconfirmed = expireUnconfirmed,
     ) { epoch, invite ->
         val count = ++inviteCount
         val listenerPort = port
@@ -236,8 +237,14 @@ class CarPlayCtrlAdvertiser internal constructor(
     private var addressEvidenceVersion = 0L
     internal val lastInvitation: CtrlInvitation<Network>? @Synchronized get() = observedInvitation()
     internal fun observedInvitation(): CtrlInvitation<Network>? = invites.latest.get()?.takeIf { it.isOn(it.network) }
+    internal fun blocksAvailabilityOn(network: Network): Boolean =
+        listenerCredentialsCurrent() && hasNetworkProof(network) && invites.blocksAvailabilityOn(network)
     @Synchronized internal fun pendingInvitationRoute(network: Network): CtrlInvitation<Network>? =
         invites.pendingRoute()?.takeIf { it.isOn(network) }
+    @Synchronized internal fun awaitingPublicationOn(network: Network, receiver: String): Boolean =
+        registeredNetwork == network && listenerCredentialsCurrent() && proofIsCurrent(registrationProof) &&
+            verifiedReceiverOn(network).equals(receiver, true) && invitationNetworkCurrent?.invoke(network) != false &&
+            invites.awaitingPublication(network)
     @Synchronized internal fun retireConnectRequests(deadline: Long): Boolean = invites.retireConnectRequests(deadline)
     @Synchronized internal fun keepConnectRequests() = invites.keepConnectRequests()
     // Read without taking the advertiser monitor: the Bluetooth probe may hold its own lock.
@@ -246,6 +253,13 @@ class CarPlayCtrlAdvertiser internal constructor(
             (invites.awaitingAcknowledgement || invites.awaitingConfirmation || observedInvitation() != null)
     val lastInvitePeerIp: String? get() = lastInvitation?.host
     internal fun discardInvitation(expected: CtrlInvitation<Network>): Boolean = invites.latest.discard(expected)
+    @Synchronized internal fun acknowledgedForRedial(network: Network, host: String): List<CtrlInvitation<Network>> =
+        invites.acknowledgedForCleanup(network) { it.network == network && EndpointScope.sameAddressOnNetwork(host, it.host) }
+
+    @Synchronized internal fun discardRedialAcks(used: List<CtrlInvitation<Network>>) =
+        used.forEach(invites::discardUsedRoute)
+
+    @Synchronized internal fun discardUsedRoute(expected: CtrlInvitation<Network>) = invites.discardUsedRoute(expected)
 
     /** A client accepted on A always carries A's listener epoch, even if B reuses both IPs. */
     @Synchronized internal fun selectNetwork(network: Network?) {
@@ -596,7 +610,7 @@ class CarPlayCtrlAdvertiser internal constructor(
     }
 
     /** Acknowledge only a complete connect; hand it off after the ACK and network/address checks. */
-    private fun handleClient(client: Socket, listener: ServerSocket, receipt: CtrlInvitationInbox.Receipt<Network>,
+    private fun handleClient(client: Socket, listener: ServerSocket, receipt: CtrlInvitationInbox.Receipt<Network, CtrlInvitation<Network>>,
                              connection: Long, proof: CtrlNetworkProof.Ticket<Network>?, attachment: CtrlNetworkProof.Connection?,
                              acceptedCredentials: Long, receiverTicket: Long) {
         val peer = runCatching { client.inetAddress?.hostAddress }.getOrNull() ?: "?"
@@ -671,9 +685,8 @@ class CarPlayCtrlAdvertiser internal constructor(
                 reply = CtrlHttpHead.Reply.STALE_NETWORK
                 invite = null
             }
-            val writingAck = AtomicBoolean(invite != null)
             val deadline = if (invite != null) ackTimer.schedule({
-                if (writingAck.compareAndSet(true, false)) runCatching { client.close() }
+                if (receipt.finishWrite(null)) runCatching { client.close() }
             }, ACK_WRITE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) else null
             try {
                 var response = reply.encode()
@@ -704,14 +717,14 @@ class CarPlayCtrlAdvertiser internal constructor(
                 }
                 if (written < response.size) output.write(response, written, response.size - written)
                 output.flush()
-                if (invite != null && !writingAck.compareAndSet(true, false)) invite = null
+                if (invite != null && !receipt.finishWrite(invite)) invite = null
             } finally {
-                writingAck.set(false)
+                receipt.finishWrite(null)
                 deadline?.cancel(false)
             }
             val candidate = invite
             val accepted = synchronized(this) {
-                val current = candidate != null && invites.current === receipt.epoch && serverSocket === listener && invitationCurrent()
+                val current = candidate != null && invites.canAcknowledge(receipt) && serverSocket === listener && invitationCurrent()
                 if (current) {
                     invitationDiagnostics.execute {
                         if (invitationCurrent()) runCatching { onDiagnostic(Event.INVITE_ACK, listener.localPort) }

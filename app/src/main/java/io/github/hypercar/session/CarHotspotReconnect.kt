@@ -195,16 +195,19 @@ internal object CarHotspotReconnect {
 
     /** A live report can reuse a compatible Android request only after it was submitted. */
     class CachedJoin(val receiver: String, val credentials: Credentials) {
-        private class SubmittedAp(val bssid: String?, val frequency: Int?)
+        private class SubmittedAp(val bssid: String?, val frequency: Int?, val unavailable: (() -> Boolean)?)
         @Volatile private var submittedAp: SubmittedAp? = null
         val submitted: Boolean get() = submittedAp != null
 
-        fun markSubmitted(bssid: String?, frequency: Int?) {
-            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency)
+        fun markSubmitted(bssid: String?, frequency: Int?, unavailable: (() -> Boolean)? = null) {
+            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency, unavailable)
         }
 
-        fun canReuse(report: CarPlayEndpoint): Boolean {
+        // Compatibility remains useful to identify a report received before onUnavailable.
+        // A report received afterwards must never share the failed Android request.
+        fun canReuse(report: CarPlayEndpoint, requireLive: Boolean = false): Boolean {
             val ap = submittedAp ?: return false
+            if (requireLive && ap.unavailable?.invoke() == true) return false
             val reportedAp = report.bluetoothHotspot?.bssid
             val frequency = CarWifiJoinPolicy.frequency(report.wifiChannel)
             return report.sourceIsCurrent && credentials.matchesLiveReport(receiver, report) &&
@@ -374,14 +377,41 @@ internal object CarHotspotReconnect {
 
         private fun withoutVerifiedRoute(endpoint: CarPlayEndpoint): CarPlayEndpoint {
             if (endpoint.verifiedAirplayNetworkHandle == null) return endpoint
-            return endpoint.copy(ipAddresses = emptyList(), gateway = null, airPlayPort = 0,
+            return credentialsOnly(endpoint)
+        }
+
+        private fun credentialsOnly(endpoint: CarPlayEndpoint) =
+            endpoint.copy(ipAddresses = emptyList(), gateway = null, airPlayPort = 0,
                 requiresBoundAirplayRoute = false, requiresMatchingAirplayCredentials = false, airplayRouteBinding = null)
+
+        /** A cache handoff reads the latest report ahead of the FIFO. Retire only that batch. */
+        fun consumeCacheReports(used: CarPlayEndpoint, route: AirplayTarget,
+                                latest: AtomicReference<CarPlayEndpoint?>) = synchronized(lock) {
+            if (closed || used.sourceGeneration == null || used.sourceGeneration !== route.sourceGeneration ||
+                used.hostMatchingAirplayRoute(route) == null) return@synchronized
+            latest.compareAndSet(used, null)
+            // A following 0x5703 may reuse the same route binding. Even matching address,
+            // generation and port cannot identify the report that authorized this dial.
+            val last = pending.indexOfFirst { it.endpoint === used }
+            if (last < 0) return@synchronized
+            for (i in last downTo 0) {
+                val arrival = pending[i]
+                val e = arrival.endpoint
+                if (e.sourceGeneration !== used.sourceGeneration || e.airPlayPort !in 1..65535 ||
+                    e.hostMatchingAirplayRoute(route.copy(port = e.airPlayPort)) == null) continue
+                if (arrival.freshAtEnqueue) pending[i] = Arrival(credentialsOnly(e), arrival.enqueuedAt, true)
+                else pending.removeAt(i)
+            }
         }
 
         private fun canQueue(endpoint: CarPlayEndpoint): Boolean =
             endpoint.sourceIsCurrent && !isRetired(endpoint) && wifiRecovery?.replacesLost(endpoint) != false
 
         fun accepts(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) { !closed && canQueue(endpoint) }
+
+        fun canResumeCredentials(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) {
+            !closed && canQueue(endpoint) && eligibleCredentials(endpoint) && !credentialsPending()
+        }
 
         fun classifyHintTransition(previous: CarPlayEndpoint?, next: CarPlayEndpoint): HintTransition = synchronized(lock) {
             val ssidChanged = previous?.ssid != null && next.ssid != null && previous.ssid != next.ssid

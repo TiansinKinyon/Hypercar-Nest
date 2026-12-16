@@ -22,7 +22,7 @@ class RemoteProfilesTest {
             assertTrue(id, selection.remote)
             assertEquals(id, brand, selection.profile?.listing?.brandId)
         }
-        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9"),
+        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9", "wireless_carplay_box"),
             effective.profiles.filter { it.usesBmwCtrlRecovery }.map { it.id }.toSet())
     }
 
@@ -297,6 +297,19 @@ class RemoteProfilesTest {
         assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
         assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
         assertEquals(10773, remote.getValue(HeadUnitProfiles.GM_CADILLAC_ID).minVersionCode)
+        assertEquals(10789, remote.getValue(HeadUnitProfiles.LANTONDA_T113_ID).minVersionCode)
+        assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
+        assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
+        assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
+        val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
+        val snapshot = RemoteProfiles.parseSnapshot(config)
+        for (version in listOf(10788, 10789)) {
+            val oldCatalog = RemoteProfiles.mergeCatalog(old, snapshot, version)
+            assertNull(oldCatalog.select(HeadUnitProfiles.AUDI_HCP3_ID).profile)
+            assertEquals(HeadUnitProfiles.AUDI_MIB3, oldCatalog.select("audi_mib3").profile)
+        }
+        val current = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10790)
+        assertTrue(current.select(HeadUnitProfiles.AUDI_HCP3_ID).profile?.preserveAudioAfterRfcomm == true)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)

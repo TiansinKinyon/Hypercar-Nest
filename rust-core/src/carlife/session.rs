@@ -193,7 +193,7 @@ impl TouchGesture {
 pub(super) struct Session {
     dialect: CarLifeDialect,
     #[cfg(test)]
-    probe_reset: Option<Arc<Notify>>,
+    probe_reset: Option<Arc<ResetRequests>>,
     #[cfg(test)]
     probe_reset_written: bool,
     challenge: String,
@@ -313,10 +313,6 @@ fn observe_buffered_authentication(progress: &Progress, dialect: CarLifeDialect,
     }
 }
 
-fn navigation_subscription()->Vec<u8> {
-    let mut module=Vec::new();proto::varint(&mut module,1,0);
-    let mut list=Vec::new();proto::varint(&mut list,1,1);proto::bytes(&mut list,2,&module);list
-}
 impl Session {
     pub(super) fn new(dialect: CarLifeDialect) -> Self {
         static NEXT_VOICE_EPOCH: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -561,19 +557,22 @@ impl Session {
                 self.encoder_actual=Some((w,h));
                 self.encoder_fps = first_int(body, 3).and_then(|rate| u32::try_from(rate).ok()).filter(|&rate| rate > 0);
                 out.push((CMD_VIDEO_ENCODER_START, vec![]));
-                if cfg.navigation_updates {
-                    self.navigation_requested=true;
-                    out.push((0x18043, navigation_subscription()));
+                // A confirmed subscription belongs to CMD and survives a VIDEO reconfiguration.
+                if cfg.navigation_updates && !self.navigation_started {
+                    self.navigation_requested = true;
+                    out.push((0x18043, navigation::subscription(navigation::MODULES)));
                 }
             }
             0x10044 if self.navigation_requested && !self.navigation_started && self.navigation_ready() => {
-                if super::navigation::supports_turn_updates(body)==Some(true) {
-                    self.navigation_started=true;
-                    out.push((0x18045,navigation_subscription()));
-                    emit_log("CARWITH-NAV: peer supports module=0; START turn-by-turn subscription");
-                } else {
-                    self.navigation_requested=false;
-                    emit_log("CARWITH-NAV: module=0 unsupported or invalid capability response; do not subscribe");
+                self.navigation_requested = false;
+                match navigation::confirmed_modules(body) {
+                    Some(ids) if !ids.is_empty() => {
+                        self.navigation_started = true;
+                        out.push((0x18045, navigation::subscription(&ids)));
+                        emit_log(&format!("CARWITH-NAV: START confirmed modules={ids:?}"));
+                    }
+                    Some(_) => emit_log("CARWITH-NAV: no requested module supported; skip START"),
+                    None => emit_log("CARWITH-NAV: invalid subscription response; skip START"),
                 }
             }
             CMD_FOREGROUND | CMD_SCREEN_ON => {
@@ -860,7 +859,7 @@ async fn write_display_init(
 }
 
 pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLifeEvent>,
-    size: Arc<Mutex<(u32,u32)>>, requested: DisplayRequest, cfg: CarLifeConfig, state: Shared, reset_request: Arc<Notify>, can_reopen_display: bool) -> Result<(),String> {
+    size: Arc<Mutex<(u32,u32)>>, requested: DisplayRequest, cfg: CarLifeConfig, state: Shared, reset_request: Arc<ResetRequests>, can_reopen_display: bool) -> Result<(),String> {
     let (mut rd, mut wr) = stream.into_split();
     let version = match cfg.dialect {
         CarLifeDialect::SystemPlain30 => vec![8, 3, 16, 0],
@@ -872,6 +871,9 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     log::info!(target: "carwith_probe", "CMD TX written id=0x{CMD_HU_PROTOCOL_VERSION:x}");
     let mut buf=Vec::new(); let mut chunk=[0;4096];
     let mut display_updates = requested.subscribe();
+    // Each new CMD socket needs the current value once, even if the source survived the dial.
+    let mut theme = cfg.theme.as_ref().map(super::theme::ThemeSource::subscribe);
+    let mut sent_theme = None;
     let mut next_reset = tokio::time::Instant::now();
     #[cfg(test)]
     { state.lock().probe_reset = Some(reset_request.clone()); }
@@ -956,7 +958,22 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         let gps = cfg.vehicle_gps.as_ref().filter(|_| state.lock().vehicle_gps_ready());
         let feature_deadline = state.lock().feature_timeout();
         let voice_deadline = state.lock().voice_lease;
+        let theme_ready = started && theme.is_some() && state.lock().navigation_ready();
         let read = tokio::select! {
+            _ = async { theme.as_mut().unwrap().changed().await }, if theme_ready => {
+                // The config holds the sender. Coalesce changes while START or a previous write was pending.
+                let mode = *theme.as_mut().unwrap().borrow_and_update();
+                let Some(night) = mode.night else { continue };
+                if sent_theme == Some((mode.epoch, night)) { continue; }
+                // CarlifeThemeChange.themeModes is a required int32, including explicit LIGHT=0.
+                let wire = state.lock().encrypt(&[8, u8::from(night)])?;
+                if !send_cmd(&mut wr, super::theme::HU_THEME_CHANGE, &wire).await {
+                    return Err("CarLife theme write failed".into());
+                }
+                sent_theme = Some((mode.epoch, night));
+                emit_log(&format!("CARLIFE-THEME: TX 0x18078 night={night} dialect={:?}", cfg.dialect));
+                continue;
+            }
             _ = reconfigure_request.notified(), if system_plain => {
                 let display=*requested.borrow();
                 let mut epoch_cfg=cfg.clone();epoch_cfg.fps=display.effective_fps(cfg.fps);
@@ -1019,14 +1036,16 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             }
             _ = display_updates.changed() => continue,
             _ = async { tokio::time::sleep_until(late_sync_deadline.unwrap()).await }, if late_sync_deadline.is_some() => continue,
-            _ = async {
+            reset = async {
                 // Leave the single Notify permit pending through the cooldown.
                 // The command socket can still read and handle other work meanwhile.
                 if next_reset > tokio::time::Instant::now() { tokio::time::sleep_until(next_reset).await; }
-                reset_request.notified().await;
+                reset_request.notified().await
             }, if started => {
                 // mcarplay CarLifeSession.requestKeyFrame: CMD 0x1800B, not CTRL or START.
-                if !send_cmd(&mut wr, 0x1800b, &[]).await { return Err("CarWith RESET write failed".into()); }
+                if !reset.send(&mut wr).await.map_err(|e| format!("CarWith RESET write failed: {e}"))? {
+                    continue;
+                }
                 #[cfg(test)]
                 { state.lock().probe_reset_written = true; }
                 next_reset = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1038,7 +1057,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 else { tokio::time::timeout(Duration::from_secs(20),rd.read(&mut chunk)).await }
             } => result.map_err(|_| "CarWith command timeout")?,
         };
-        let n=read.map_err(|e|e.to_string())?;
+        let n=read.map_err(|e|format!("CMD read ioKind={:?} errno={:?}", e.kind(), e.raw_os_error()))?;
         if n==0 { return Err("CarWith command EOF".into()); }
         buf.extend_from_slice(&chunk[..n]);
         observe_buffered_authentication(&protocol_progress, cfg.dialect, &buf);
@@ -1080,6 +1099,14 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 dispatch_navigation(kind,&payload,&state,&events,trace);
             } else if rx_log.due(kind, payload.len(), status == (true,true,true), std::time::Instant::now()) {
                 emit_log(&format!("CARWITH-HS: RX 0x{kind:x} {}B proof={} admitted={} encrypted={}",payload.len(),status.0,status.1,status.2));
+            }
+            if kind == super::media_info::MEDIA_INFO {
+                let ready = { let s = state.lock(); s.started && s.navigation_ready() };
+                if ready {
+                    if let Some(info) = super::media_info::decode(&payload) {
+                        let _ = events.send(CarLifeEvent::MediaInfo(info));
+                    }
+                }
             }
             if kind==CMD_VIDEO_ENCODER_INIT_DONE {
                 let (w,h)=parse_encoder_info(&payload); *size.lock()=(w,h);
@@ -1165,7 +1192,7 @@ async fn write_touch_frames(
     Ok(true)
 }
 
-pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedControl>>>, state: Shared, stop: Arc<Notify>) {
+pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedControl>>>, state: Shared, stop: Arc<Notify>) -> ChannelEnd {
     let mut sent=0u64;
     let mut last_selector: Option<(u64, std::time::Instant)> = None;
     let mut gesture = TouchGesture::default();
@@ -1178,11 +1205,14 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             // gesture state before accepting any input for the next encoder epoch.
             queue.lock().clear();
             let cancel=gesture.release().concat();
-            if !cancel.is_empty() && !matches!(tokio::time::timeout(Duration::from_millis(250),stream.write_all(&cancel)).await,Ok(Ok(()))) {return;}
+            if !cancel.is_empty() {
+                let result = tokio::time::timeout(Duration::from_millis(250), stream.write_all(&cancel)).await;
+                if let Some(end) = ChannelEnd::write_error("CTRL", "cancelWrite", result) { return end; }
+            }
             gesture_grant=None;encoder_epoch=epoch;
         }
         if gesture_grant.as_ref().is_some_and(|grant| grant.with_current(|| ()).is_none()) {
-            if write_touch_frames(&mut stream, &state, gesture.release(), None).await.is_err() { return; }
+            if let Err(e) = write_touch_frames(&mut stream, &state, gesture.release(), None).await { return ChannelEnd::io("CTRL", "releaseWrite", e); }
             gesture_grant = None;
         }
         let frame={let mut q=queue.lock(); if q.is_empty(){None}else{Some(q.remove(0))}};
@@ -1191,7 +1221,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                 if packet.expires.is_some_and(|at| std::time::Instant::now() >= at) { continue; }
                 match input {
                     QueuedTouch::Release => {
-                        if write_touch_frames(&mut stream, &state, gesture.release(), None).await.is_err() { return; }
+                        if let Err(e) = write_touch_frames(&mut stream, &state, gesture.release(), None).await { return ChannelEnd::io("CTRL", "releaseWrite", e); }
                         gesture_grant = None;
                     }
                     QueuedTouch::Report(report, size) => {
@@ -1202,7 +1232,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                         };
                         if report.action & 0xff == TOUCH_CANCEL {
                             if same_grant {
-                                if write_touch_frames(&mut stream, &state, gesture.release(), None).await.is_err() { return; }
+                                if let Err(e) = write_touch_frames(&mut stream, &state, gesture.release(), None).await { return ChannelEnd::io("CTRL", "releaseWrite", e); }
                                 gesture_grant = None;
                             }
                             continue;
@@ -1214,7 +1244,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                         }
                         if report.grant.as_ref().is_some_and(|grant| grant.with_current(|| ()).is_none()) { continue; }
                         if gesture.active && !same_grant {
-                            if write_touch_frames(&mut stream, &state, gesture.release(), None).await.is_err() { return; }
+                            if let Err(e) = write_touch_frames(&mut stream, &state, gesture.release(), None).await { return ChannelEnd::io("CTRL", "releaseWrite", e); }
                             gesture_grant = None;
                         }
                         let mut next = gesture.clone();
@@ -1228,7 +1258,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                                 if sent <= 8 || sent % 60 == 0 { crate::emit_hid_log(&format!("CARWITH-TOUCH: encrypted CTRL report #{sent}")); }
                             }
                             Ok(false) => {}
-                            Err(_) => return,
+                            Err(e) => return ChannelEnd::io("CTRL", "touchWrite", e),
                         }
                     }
                 }
@@ -1244,7 +1274,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                 if code == previous && due > std::time::Instant::now() {
                     if packet.expires.is_some_and(|expires| due >= expires) { continue; }
                     tokio::select! {
-                        _ = stop.notified() => return,
+                        _ = stop.notified() => return ChannelEnd::new("CTRL", "stopped"),
                         _ = tokio::time::sleep_until(due.into()) => {}
                     }
                 }
@@ -1260,12 +1290,12 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                     continue;
                 }
                 if !s.started { if packet.expires.is_some(){emit_log("CARWITH-CTRL: source not ready; command dropped");} continue; }
-                let Ok(body)=s.encrypt(&body) else {return};
+                let Ok(body)=s.encrypt(&body) else {return ChannelEnd::new("CTRL", "encryptFailed")};
                 build_cmd_frame(kind,&body)
             };
-            if stream.write_all(&wire).await.is_err(){
+            if let Err(error) = stream.write_all(&wire).await {
                 if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} CTRL write failed")); }
-                return;
+                return ChannelEnd::io("CTRL", "write", error);
             }
             sent+=1;
             if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: encrypted CTRL written key={code} (execution unconfirmed)")); }
@@ -1279,13 +1309,13 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
         } else {
             let plain=state.lock().is_system_plain();
             tokio::select! {
-                _=stop.notified()=>return,
+                _=stop.notified()=>return ChannelEnd::new("CTRL", "stopped"),
                 result=stream.readable(), if plain => {
-                    if result.is_err() { return; }
+                    if let Err(e) = result { return ChannelEnd::io("CTRL", "readable", e); }
                     let mut discard=[0u8;1024];
                     match stream.try_read(&mut discard) {
-                        Ok(0)=>return,
-                        Err(error) if error.kind()!=std::io::ErrorKind::WouldBlock=>return,
+                        Ok(0)=>return ChannelEnd::new("CTRL", "eof"),
+                        Err(error) if error.kind()!=std::io::ErrorKind::WouldBlock=>return ChannelEnd::io("CTRL", "read", error),
                         _=>{}
                     }
                 }
@@ -1309,12 +1339,16 @@ fn dispatch_navigation(kind:u32, payload:&[u8], state:&Shared, events:&mpsc::Unb
     let _=events.send(CarLifeEvent::Navigation(update));
 }
 
-pub(super) async fn data(mut stream:TcpStream,state:Shared,events:mpsc::UnboundedSender<CarLifeEvent>) {
+pub(super) async fn data(mut stream:TcpStream,state:Shared,events:mpsc::UnboundedSender<CarLifeEvent>) -> ChannelEnd {
     emit_log("CARWITH-DATA: channel=DATA monitoring framed input (metadata only)");
     let mut buf=Vec::new(); let mut chunk=[0u8;4096];
     let mut diagnostic=super::navigation::Diagnostics::default();
     loop {
-        let n=match stream.read(&mut chunk).await {Ok(0)|Err(_)=>return,Ok(n)=>n};
+        let n=match stream.read(&mut chunk).await {
+            Ok(0) => return ChannelEnd::new("DATA", "eof"),
+            Err(error) => return ChannelEnd::io("DATA", "read", error),
+            Ok(n) => n,
+        };
         buf.extend_from_slice(&chunk[..n]);
         while let Some((kind,payload,consumed))=read_cmd_frame(&buf) {
             buf.drain(..consumed);
@@ -1367,7 +1401,7 @@ mod tests {
             stop: Arc::new(DialStop::default()),
             input_queue: queue.clone(),
             encoder_size: Arc::new(Mutex::new((1920, 720))),
-            keyframe_request: Arc::new(Notify::new()),
+            keyframe_request: Arc::default(),
         };
         let mut local_keys = Vec::new();
         for (key, wire_code) in [
@@ -1392,7 +1426,7 @@ mod tests {
     async fn voice_start_uses_ctrl_protobuf_and_has_an_expiry() {
         let queue=Arc::new(Mutex::new(Vec::new()));
         let hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
-            encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::new(Notify::new())};
+            encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::default()};
         {
             assert!(hub.system_voice_epoch().is_none());
             assert!(!hub.system_voice_key(0x22));
@@ -1409,7 +1443,7 @@ mod tests {
     fn phone_keys_preserve_carwith_commands_and_route_other_sources_to_local_call_control() {
         let queue=Arc::new(Mutex::new(Vec::new()));
         let mut hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
-            encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::new(Notify::new())};
+            encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::default()};
         let mut local=Vec::new();
         for (key,code) in [(0xb0020,2),(0xb0026,3)] {
             crate::engine::route_display_key(None,key,|key|local.push(key));
@@ -1469,10 +1503,11 @@ mod tests {
             assert_eq!(state.lock().decrypt(&encrypted).unwrap(),[8,code]);
         }
         stop.notify_one();
-        tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
+        assert_eq!(end.to_string(), "channel=CTRL reason=stopped");
     }
     use tokio::net::TcpListener;
-    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
+    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
 
     #[test]
     fn vehicle_gps_requires_this_command_sessions_gps_subscription_and_encryption() {
@@ -1712,6 +1747,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independent_test_listeners_do_not_wait_for_another_port_group() {
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (hub, events) = CarLifeHub::connect_to_ports(cfg(), "127.0.0.1".into(), [port; 7],
+                Arc::new(DialStop::default()), None, |_| {}).unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+            sessions.push((hub, events, listener, connection));
+        }
+    }
+
+    #[tokio::test]
     async fn same_address_dialer_waits_for_all_seven_previous_sockets() {
         // The entry command already reached Android. Both owners see the same listeners.
         let mut listeners = Vec::new();
@@ -1912,7 +1960,7 @@ mod tests {
             let display = DisplayRequest::new(if cached { initial } else { ReceiverDisplay::default() });
             let (events, _rx) = mpsc::unbounded_channel();
             let task = tokio::spawn(run(stream, events, Arc::new(Mutex::new((0, 0))), display.clone(), c,
-                state.clone(), Arc::new(Notify::new()), true));
+                state.clone(), Arc::default(), true));
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
             if !cached { display.send_replace(initial); }
             phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
@@ -1954,7 +2002,7 @@ mod tests {
         let display = DisplayRequest::new(ReceiverDisplay::default());
         let size = Arc::new(Mutex::new((0, 0)));
         let (events, _rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), c, state.clone(), Arc::new(Notify::new()), true));
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), c, state.clone(), Arc::default(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         let (kind, body) = late_display_frame(&mut phone).await.unwrap();
@@ -2002,7 +2050,7 @@ mod tests {
         let size = Arc::new(Mutex::new((0, 0)));
         let (events, _rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), config, state.clone(),
-            Arc::new(Notify::new()), true));
+            Arc::default(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         let (kind, body) = late_display_frame(&mut phone).await.unwrap();
@@ -2036,7 +2084,7 @@ mod tests {
         let canvas = (2400, 1080);
         let size = Arc::new(Mutex::new((0, 0)));
         let display = DisplayRequest::new(ReceiverDisplay { size: canvas, ..Default::default() });
-        let reset = Arc::new(Notify::new());
+        let reset = Arc::new(ResetRequests::default());
         let (events, _rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), reset.clone(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
@@ -2084,7 +2132,7 @@ mod tests {
         }
         let display = DisplayRequest::new(ReceiverDisplay { size: canvas, ..Default::default() });
         let (events, _rx) = mpsc::unbounded_channel();
-        let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+        let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::default(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_INIT);
@@ -2117,7 +2165,7 @@ mod tests {
             let (events, _rx) = mpsc::unbounded_channel();
             let mut config = cfg();
             config.recover_missing_first_frame = startup_watchdog;
-            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), config, state.clone(), Arc::new(Notify::new()), true));
+            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), config, state.clone(), Arc::default(), true));
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
             phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_INIT);
@@ -2165,7 +2213,7 @@ mod tests {
             let size = Arc::new(Mutex::new((0, 0)));
             let display = DisplayRequest::new(ReceiverDisplay { size: cached.0, max_fps: Some(cached.1), confirmed: false , preserve_source_canvas: false});
             let (events, _rx) = mpsc::unbounded_channel();
-            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+            let mut task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::default(), true));
             assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
             phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
             let (kind, body) = late_display_frame(&mut phone).await.unwrap();
@@ -2208,7 +2256,7 @@ mod tests {
         let size = Arc::new(Mutex::new((0, 0)));
         let (events, _rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), config, state.clone(),
-            Arc::new(Notify::new()), true));
+            Arc::default(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         let (kind, body) = late_display_frame(&mut phone).await.unwrap();
@@ -2242,7 +2290,7 @@ mod tests {
         // The live dimensions differ from the uncached 16:9 fallback and its ACK.
         let display = DisplayRequest::new(ReceiverDisplay::default());
         let (events, _rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::default(), true));
         assert_eq!(frame(&mut phone).await.0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         assert_eq!(frame(&mut phone).await.0, CMD_VIDEO_ENCODER_INIT);
@@ -2262,7 +2310,7 @@ mod tests {
         let state = microphone_test_session();
         state.lock().started = false;
         let (events, mut rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), false));
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::default(), false));
         assert_eq!(frame(&mut phone).await.0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         let (kind, bytes) = frame(&mut phone).await;
@@ -2295,7 +2343,7 @@ mod tests {
         let size = Arc::new(Mutex::new((0, 0)));
         let display = DisplayRequest::new(ReceiverDisplay::default());
         let (events, _rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::new(Notify::new()), true));
+        let task = tokio::spawn(run(stream, events, size.clone(), display.clone(), cfg(), state.clone(), Arc::default(), true));
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
         phone.write_all(&build_cmd_frame(0x10026, &[])).await.unwrap();
         assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_INIT);
@@ -2459,6 +2507,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receiver_theme_cmd_waits_for_start_deduplicates_and_replays_on_reconnect() {
+        use crate::carlife::theme::ThemeSource;
+        for dialect in [CarLifeDialect::CarWithEncrypted41, CarLifeDialect::SystemPlain30, CarLifeDialect::SystemPlain32] {
+            let source = ThemeSource::default();
+            let panel = source.attach();
+            panel.legacy(false);
+            for round in 0..2 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (mut phone, _) = listener.accept().await.unwrap();
+                let mut config = cfg();
+                config.dialect = dialect;
+                config.theme = Some(source.clone());
+                let state = microphone_test_session();
+                {
+                    let mut s = state.lock();
+                    s.dialect = dialect;
+                    s.started = false;
+                    s.matched = true;
+                    s.features_sent = true;
+                    s.info = Some(Default::default());
+                    s.init_sent = true;
+                    if dialect.is_system_plain() { s.seed = None; }
+                }
+                let (events, _rx) = mpsc::unbounded_channel();
+                let task = tokio::spawn(run(stream, events, Arc::new(Mutex::new((1280,720))),
+                    DisplayRequest::new(Default::default()), config, state.clone(), Arc::default(), true));
+                assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_HU_PROTOCOL_VERSION);
+                if round == 0 { panel.ui(true); }
+                let init = state.lock().encrypt(&proto_encoder_info_payload(1280, 720, 30)).unwrap();
+                phone.write_all(&build_cmd_frame(CMD_VIDEO_ENCODER_INIT_DONE, &init)).await.unwrap();
+                assert_eq!(late_display_frame(&mut phone).await.unwrap().0, CMD_VIDEO_ENCODER_START);
+                for (index, night) in [true, false, true].into_iter().enumerate() {
+                    if index > 0 { panel.ui(night); }
+                    let (id, wire) = tokio::time::timeout(Duration::from_secs(1), late_display_frame(&mut phone))
+                        .await.expect("missing theme command").unwrap();
+                    assert_eq!(id, 0x18078);
+                    assert_eq!(wire.len(), if dialect.is_system_plain() { 2 } else { 16 });
+                    assert_eq!(state.lock().decrypt(&wire).unwrap(), [8, u8::from(night)]);
+                    panel.ui(night);
+                    panel.legacy(!night);
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(40), late_display_frame(&mut phone)).await.is_err());
+                drop(phone);
+                assert!(task.await.unwrap().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn desktop_click_reaches_live_source_and_preserves_cmd_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -2467,7 +2565,7 @@ mod tests {
         state.lock().started = false;
         let (events, mut rx) = mpsc::unbounded_channel();
         let size = Arc::new(Mutex::new((1280,720)));
-        let task = tokio::spawn(run(stream,events,size.clone(),DisplayRequest::new(ReceiverDisplay::default()),cfg(),state.clone(),Arc::new(Notify::new()), true));
+        let task = tokio::spawn(run(stream,events,size.clone(),DisplayRequest::new(ReceiverDisplay::default()),cfg(),state.clone(),Arc::default(), true));
         let click = build_cmd_frame(CMD_GO_TO_DESKTOP,&[]);
         phone.write_all(&click).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(100),rx.recv()).await.is_err());
@@ -2540,7 +2638,7 @@ mod tests {
         let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut phone, _) = listener.accept().await.unwrap();
         let state = Shared::new(Mutex::new(Session::default()));
-        let reset = Arc::new(Notify::new());
+        let reset = Arc::new(ResetRequests::default());
         let (events, _rx) = mpsc::unbounded_channel();
         let size = Arc::new(Mutex::new((1280, 720)));
         let task = tokio::spawn(run(stream, events, size.clone(), DisplayRequest::new(ReceiverDisplay::default()), cfg(), state.clone(), reset.clone(), true));
@@ -2565,6 +2663,49 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(1100), next(&mut phone)).await.is_err());
         drop(phone);
         assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dequeued_reset_rechecks_grant_on_retry_before_first_cmd_byte() {
+        let resets = ResetRequests::default();
+        let old = crate::screen::keyframe::ScreenReset::default();
+        resets.screen(old.clone());
+        let selected = resets.notified().await;
+        let blocked = selected.try_prefix(&mut || Err(std::io::ErrorKind::WouldBlock.into()));
+        assert_eq!(blocked.unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        old.cancel();
+        let latest = crate::screen::keyframe::ScreenReset::default();
+        resets.screen(latest.clone());
+        assert!(selected.try_prefix(&mut || panic!("old RESET was written")).is_none());
+        let current = resets.notified().await;
+        assert_eq!(current.try_prefix(&mut || Ok(8)).unwrap().unwrap(), 8);
+        resets.notify_one();
+        latest.cancel();
+        assert!(matches!(resets.notified().await, ResetReason::Source));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn screen_reset_rechecks_ownership_after_cooldown_and_keeps_independent_source_requests() {
+        let resets = ResetRequests::default();
+        let old = crate::screen::keyframe::ScreenReset::default();
+        resets.screen(old.clone());
+        old.cancel();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(10), resets.notified()).await.is_err());
+        let old = crate::screen::keyframe::ScreenReset::default();
+        let latest = crate::screen::keyframe::ScreenReset::default();
+        resets.screen(old.clone());
+        resets.screen(latest.clone());
+        old.cancel();
+        tokio::time::timeout(Duration::from_millis(10), resets.notified()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), resets.notified()).await.is_err());
+        resets.screen(latest.clone());
+        resets.retire_screen();
+        assert!(tokio::time::timeout(Duration::from_millis(10), resets.notified()).await.is_err());
+        resets.notify_one();
+        resets.screen(latest.clone());
+        latest.cancel();
+        tokio::time::timeout(Duration::from_millis(10), resets.notified()).await.unwrap();
     }
 
     #[test] fn aes_ecb_matches_known_block_and_rejects_bad_padding() {
@@ -2762,24 +2903,44 @@ mod navigation_tests {
         let event=tokio::time::timeout(Duration::from_secs(2),rx.recv()).await.unwrap().unwrap();
         assert!(matches!(event,CarLifeEvent::Navigation(Some(n)) if n.turn==Some(5) && n.distance==Some(35)));
         client.shutdown().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2),task).await.unwrap().unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2),task).await.unwrap().unwrap();
+        assert_eq!(end.to_string(), "channel=DATA reason=eof");
     }
 }
 
 #[cfg(test)]
 mod navigation_subscription_tests {
     use super::*;
-    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,bt_address:String::new(),bt_name:String::new()}}
+    const BOTH: &[u8] = &[8,2,18,4,8,0,16,1,18,4,8,1,16,1];
+    const ZERO: &[u8] = &[8,1,18,4,8,0,16,1];
+    const ONE: &[u8] = &[8,1,18,4,8,1,16,1];
+    fn config(enabled:bool)->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:enabled,microphone:None,vehicle_gps:None,theme:None,bt_address:String::new(),bt_name:String::new()}}
     fn ready()->Session {let mut s=Session::default();s.proof_ok=true;s.admitted=true;s.ready=true;s.init_sent=true;s}
     #[test] fn capability_query_ack_then_start_only_once() {
         let mut s=ready();let c=config(true);
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
         let actions=s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
         assert_eq!(actions.iter().map(|a|a.0).collect::<Vec<_>>(),vec![CMD_VIDEO_ENCODER_START,0x18043]);
-        assert_eq!(actions[1].1,vec![8,1,18,2,8,0]);
-        let response=[8,1,18,4,8,0,16,1];
-        let start=s.receive(0x10044,&response,&c).unwrap();
-        assert_eq!(start,vec![(0x18045,vec![8,1,18,2,8,0])]);
-        assert!(s.receive(0x10044,&response,&c).unwrap().is_empty());
+        assert_eq!(actions[1].1,BOTH);
+        assert!(s.receive(u32::MAX,&[],&c).unwrap().is_empty());
+        s.admitted=false;
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        s.admitted=true;
+        assert_eq!(s.receive(0x10044,BOTH,&c).unwrap(),vec![(0x18045,BOTH.to_vec())]);
+        assert!(s.receive(0x10044,ZERO,&c).unwrap().is_empty());
+    }
+    #[test] fn start_contains_only_requested_and_confirmed_modules() {
+        for (response, expected) in [
+            (ZERO, ZERO), (ONE, ONE),
+            (&[8,2,18,4,8,0,16,1,18,4,8,1,16,0], ZERO),
+            (&[8,2,18,4,8,1,16,1,18,4,8,0,16,0], ONE),
+            (&[8,2,18,4,8,2,16,1,18,4,8,1,16,1], ONE),
+        ] {
+            let mut s=ready();let c=config(true);
+            s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
+            assert_eq!(s.receive(0x10044,response,&c).unwrap(),vec![(0x18045,expected.to_vec())]);
+            assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        }
     }
     #[test] fn disabled_unsupported_and_unsolicited_responses_do_not_start_subscription() {
         let mut s=ready();let c=config(false);
@@ -2788,7 +2949,23 @@ mod navigation_subscription_tests {
         let mut s=ready();let c=config(true);
         s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
         assert!(s.receive(0x10044,&[8,1,18,4,8,0,16,0],&c).unwrap().is_empty());
-        assert!(super::super::navigation::supports_turn_updates(&[8,2,18,4,8,0,16,1]).is_none());
+        assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+    }
+    #[test] fn malformed_or_unrelated_response_cannot_start_a_partial_subscription() {
+        for response in [
+            &[][..], &[8,0], &[8,1,18,4,8,8,16,1], &[8,2,18,4,8,0,16,1],
+            &[8,2,18,4,8,0,16,1,18,4,8,0,16,0], // duplicate module
+            &[8,2,18,4,8,0,16,1,18,2,8,1],      // missing supportFlag
+            &[8,2,18,4,8,0,16,1,18,4,8,1,16,2], // invalid supportFlag
+            &[8,2,18,4,8,0,16,1,18,4,8,1,16],   // truncated
+            &[8,1,18,6,8,0,16,1,16,1],          // duplicate supportFlag
+            &[8,1,18,6,8,0,8,1,16,1],           // duplicate ID field
+        ] {
+            let mut s=ready();let c=config(true);
+            s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&c).unwrap();
+            assert!(s.receive(0x10044,response,&c).unwrap().is_empty(),"{response:?}");
+            assert!(s.receive(0x10044,BOTH,&c).unwrap().is_empty());
+        }
     }
 }
 
@@ -2797,7 +2974,7 @@ mod system_plain_tests {
     use super::*;
     fn cfg() -> CarLifeConfig {
         CarLifeConfig { dialect: CarLifeDialect::SystemPlain30, manufacturer: "BMW".into(), model: "ID8.5".into(),
-            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,
+            width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:true,microphone:None,vehicle_gps:None,theme:None,
             bt_address:"00:11:22:33:44:55".into(),bt_name:"Actual receiver".into() }
     }
 
@@ -2891,7 +3068,7 @@ mod system_plain_tests {
             let mut session=Session::new(cfg().dialect);
             session.receive(CMD_MD_INFO,&[],&cfg()).unwrap();session.receive(CMD_VERSION_MATCH_STATUS,&[8,1],&cfg()).unwrap();
             let state=Arc::new(Mutex::new(session));let (tx,mut rx)=mpsc::unbounded_channel();
-            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::new(DiagnosticPhase::default()),None));
+            let task=tokio::spawn(handle_media_client(stream,tx,kind,"audio-test",Some(state.clone()),Arc::default(),None,None));
             peer.write_all(&build_media_frame(init,0,&[8,128,247,2,16,1])).await.unwrap(); // 48000/mono
             if !tts { assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { active: true, .. }))); }
             assert!(matches!(tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap(),
@@ -2983,6 +3160,23 @@ mod system_plain_tests {
         assert!(s.feature_timeout().is_none());
         assert!(s.receive(0x10022,&[],&cfg).unwrap().is_empty());
     }
+    #[test]
+    fn system_plain_confirmed_navigation_survives_video_reconfiguration() {
+        let cfg=cfg();let mut s=Session::new(cfg.dialect);
+        s.receive(CMD_MD_INFO,&[],&cfg).unwrap();
+        s.receive(CMD_VERSION_MATCH_STATUS,&[8,1],&cfg).unwrap();
+        s.receive(0x10022,&[],&cfg).unwrap();
+        s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&cfg).unwrap();
+        let accepted=vec![8,1,18,4,8,1,16,1];
+        assert_eq!(s.receive(0x10044,&accepted,&cfg).unwrap(),vec![(0x18045,accepted.clone())]);
+        s.reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
+        s.receive(0x10022,&[],&cfg).unwrap();
+        let actions=s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1600,600,30),&cfg).unwrap();
+        assert_eq!(actions,vec![(CMD_VIDEO_ENCODER_START,vec![])]);
+        assert!(s.receive(0x10044,&accepted,&cfg).unwrap().is_empty());
+        assert!(Session::new(cfg.dialect).receive(0x10044,&accepted,&cfg).unwrap().is_empty());
+    }
+
     #[test]
     fn system_plain_gps_without_subscription_survives_video_reconfiguration() {
         let cfg=cfg();let mut s=Session::new(cfg.dialect);
@@ -3085,7 +3279,7 @@ mod system_plain_tests {
         let (mut peer,_)=listener.accept().await.unwrap();
         let (events,_rx)=mpsc::unbounded_channel();
         let task=tokio::spawn(run(socket,events,Arc::new(Mutex::new((1280,720))),
-            DisplayRequest::new(ReceiverDisplay::default()),cfg,state.clone(),Arc::new(Notify::new()),true));
+            DisplayRequest::new(ReceiverDisplay::default()),cfg,state.clone(),Arc::default(),true));
         assert_eq!(next_frame(&mut peer).await,(CMD_HU_PROTOCOL_VERSION,vec![8,3,16,0]));
         let mut byte=[0];
         assert!(tokio::time::timeout(Duration::from_millis(100),peer.read(&mut byte)).await.is_err(), "expired voice must not reach CMD");
@@ -3109,7 +3303,7 @@ mod system_plain_tests {
         let (mut peer,_)=listener.accept().await.unwrap();
         let (events,_rx)=mpsc::unbounded_channel();
         let task=tokio::spawn(run(socket,events,Arc::new(Mutex::new((1280,720))),
-            DisplayRequest::new(ReceiverDisplay::default()),cfg,state.clone(),Arc::new(Notify::new()),true));
+            DisplayRequest::new(ReceiverDisplay::default()),cfg,state.clone(),Arc::default(),true));
         assert_eq!(next_frame(&mut peer).await,(CMD_HU_PROTOCOL_VERSION,vec![8,3,16,0]));
         (state,peer,task)
     }

@@ -54,6 +54,8 @@ data class CarPlayEndpoint(
     val partialWirelessApReport: Boolean = false,
     /** The hotspot credentials in this report were received on Bluetooth in 0x5703. */
     val legacyWifiConfiguration: Boolean = false,
+    /** A matching 0x4301 may carry 0x5703 evidence for pairing, never for legacy discovery. */
+    val matchesLive5703: Boolean = false,
 ) {
     val verifiedAirplayNetworkHandle: Long? get() = airplayRouteBinding?.networkHandle
     internal fun matchesHotspotRequest(next: CarPlayEndpoint, associated: Boolean = false): Boolean =
@@ -82,11 +84,18 @@ class Iap2EndpointGeneration internal constructor(
     internal val rfcommRegistration: Long = 0,
     private val publisher: () -> Boolean = { true },
     private val parent: Iap2EndpointGeneration? = null,
+    private val pairingRecovery: java.util.concurrent.atomic.AtomicBoolean = parent?.pairingRecovery ?: java.util.concurrent.atomic.AtomicBoolean(),
     private val firstPairCurrent: () -> Boolean = { true },
     private val current: () -> Boolean = { true },
 ) {
     @Volatile private var retired = false
     @Volatile private var wildlanderPeer: String? = null
+    @Volatile private var verifiedMfiKey: java.security.PublicKey? = null
+    internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
+    internal fun mfiKey(): java.security.PublicKey? =
+        if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null
+    internal fun claimPairingRecovery(): Boolean =
+        canPublish && pairingRecovery.compareAndSet(false, true)
     internal val isCurrent: Boolean get() = !retired && current()
     internal val canPublish: Boolean get() = isCurrent && publisher()
     internal fun isFirstPairTargetCurrent(): Boolean = firstPairCurrent() && parent?.isFirstPairTargetCurrent() != false
@@ -174,6 +183,7 @@ class Iap2Coordinator(
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
+    private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
 
     private val appContext = context.applicationContext
@@ -193,9 +203,20 @@ class Iap2Coordinator(
     )
 
     val isRunning: Boolean get() = bluetooth?.isRunning == true
+    internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
+    internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
+    internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true
     val isListening: Boolean get() = bluetooth?.isListening == true
+    internal fun discoveryListenerCheck(enqueueDiagnostic: (String) -> Unit): () -> Boolean {
+        val gate = CarPlayDiscoveryGate(enqueueDiagnostic)
+        return {
+            val bt = bluetooth
+            bt != null && bt.discoveryReady(gate) && bluetooth === bt
+        }
+    }
+
     val rfcommAccepting: Boolean get() = bluetooth?.rfcommAccepting == true
 
     /** 本次启动以来成功建过几轮 iAP2 会话（0 = 车机一次都没连进来）。 */
@@ -273,6 +294,7 @@ class Iap2Coordinator(
                     captureRfcommStamp = captureRfcommStamp,
                     carSelectionProvider = carSelectionProvider,
                     wifiCredentialHistory = wifiCredentialHistory,
+                    onMfiResult = onMfiResult,
                     onSessionEnded = { reason -> log("IAP2: 会话结束（$reason），继续监听/出站等待重连") },
                 )
             bluetooth = bt

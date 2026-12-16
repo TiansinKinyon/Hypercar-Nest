@@ -23,8 +23,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -50,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference
  * 上下文），查询恒为「未连接」，反而掩盖真实状态。故固定在应用进程内做。
  */
 object BtProfiles {
+    internal val dropGate = ProfileDropGate()
     private const val TAG = "BT-PROFILE"
 
     /** 「自己断开」宽限窗口：足够覆盖广播到达延迟，又不至于把真正的下车事件吞掉。 */
@@ -129,6 +128,7 @@ object BtProfiles {
     fun disconnect(
         context: Context,
         device: BluetoothDevice,
+        allowed: () -> Boolean = { true },
     ): List<String> {
         val address =
             try {
@@ -137,15 +137,23 @@ object BtProfiles {
                 return emptyList()
             }
         val before = connectedNames(context, address)
-        if (before.isEmpty()) return emptyList()
-        markSelfDrop(address)
+        if (before.isEmpty() || Thread.currentThread().isInterrupted || !allowed()) return emptyList()
+        var started = false
         for (id in profiles) {
             if (profileName(id) !in before) continue
-            proxy(context, id)?.let { disconnectProfile(it, device) }
+            val service = proxy(context, id) ?: continue
+            // Getting the proxy can block while an incoming RFCOMM session is admitted.
+            val admitted = dropGate.dropIfCurrent(allowed) {
+                if (!started) markSelfDrop(address)
+                started = true
+                disconnectProfile(service, device)
+            }
+            if (!admitted) break
         }
+        if (!started) return emptyList()
         // 只允许配置文件级操作，不能升级成 BluetoothDevice.disconnect()：
         // 整个设备的断开可能连带影响系统配对及同设备的其它连接。
-        awaitDisconnected(context, address, 1_500L)
+        if (allowed()) awaitDisconnected(context, address, 1_500L)
         return before
     }
 
@@ -192,6 +200,7 @@ object BtProfiles {
             try {
                 Thread.sleep(120)
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
                 return false
             }
         }
@@ -202,6 +211,7 @@ object BtProfiles {
         context: Context,
         profile: Int,
     ): BluetoothProfile? {
+        if (Thread.currentThread().isInterrupted) return null
         synchronized(proxies) { proxies[profile]?.let { return it } }
         val adapter =
             (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
@@ -214,8 +224,7 @@ object BtProfiles {
             Log.w(TAG, "proxy() 在主线程调用——getProfileProxy 回调会被阻塞，返回 null")
             return null
         }
-        val latch = CountDownLatch(1)
-        val ref = AtomicReference<BluetoothProfile?>(null)
+        val request = ProfileProxyRequest(proxies, profile)
         val requested =
             try {
                 adapter.getProfileProxy(
@@ -225,14 +234,14 @@ object BtProfiles {
                             id: Int,
                             service: BluetoothProfile,
                         ) {
-                            ref.set(service)
-                            latch.countDown()
+                            if (!request.connected(service)) {
+                                runCatching { adapter.closeProfileProxy(id, service) }
+                            }
                         }
 
                         override fun onServiceDisconnected(id: Int) {
                             // 蓝牙服务重启后旧代理失效：清缓存，下次重新获取
-                            synchronized(proxies) { proxies.remove(id) }
-                            latch.countDown()
+                            request.disconnected()
                         }
                     },
                     profile,
@@ -241,8 +250,7 @@ object BtProfiles {
                 false
             }
         if (!requested) return null
-        if (!latch.await(1_200, TimeUnit.MILLISECONDS)) return null
-        return ref.get()?.also { synchronized(proxies) { proxies[profile] = it } }
+        return request.await(1_200)
     }
 
     /**

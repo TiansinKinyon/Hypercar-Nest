@@ -4,7 +4,7 @@ use tokio::net::TcpListener;
 
 fn config() -> CarLifeConfig {
     CarLifeConfig {dialect:CarLifeDialect::SystemAuto,manufacturer:"Test HU".into(),model:"Receiver".into(),
-        width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,
+        width:1280,height:720,fps:30,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,
         bt_address:"00:11:22:33:44:55".into(),bt_name:"Test HU".into()}
 }
 async fn listeners() -> (Vec<TcpListener>,[u16;7]) {
@@ -102,6 +102,29 @@ async fn encrypted_start_with_canvas(cmd: &mut TcpStream, late_video: Option<u16
     send(cmd,CMD_VIDEO_ENCODER_INIT_DONE,&crypt(&proto_encoder_info_payload(canvas.0,canvas.1,30),Some(&seed),true).unwrap()).await;
     assert_eq!(frame(cmd).await.0,CMD_VIDEO_ENCODER_START);
     (seed,challenge,late_video)
+}
+
+#[tokio::test]
+async fn receiver_theme_survives_system_carlife_fallback_without_leaking_into_handshake() {
+    let (listeners, ports) = listeners().await;
+    let source = crate::carlife::theme::ThemeSource::default();
+    let panel = source.attach();
+    panel.legacy(true);
+    let mut cfg = config();
+    cfg.theme = Some(source);
+    let stop = Arc::new(DialStop::default());
+    let (_hub, _events) = CarLifeHub::connect_to_ports(cfg, "127.0.0.1".into(), ports, stop.clone(), None, |_| {}).unwrap();
+    let mut probe = accept_round(&listeners).await;
+    assert_eq!(frame(&mut probe[0]).await, (CMD_HU_PROTOCOL_VERSION, vec![8, 4, 16, 1]));
+    send(&mut probe[0], CMD_VERSION_MATCH_STATUS, &[8, 2]).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), probe[0].read_u8()).await.unwrap().is_err());
+    drop(probe);
+    let mut peers = accept_round(&listeners).await;
+    plain_start(&mut peers[0]).await;
+    assert_eq!(frame(&mut peers[0]).await, (0x18078, vec![8, 1]));
+    panel.legacy(false);
+    assert_eq!(frame(&mut peers[0]).await, (0x18078, vec![8, 0]));
+    stop.cancel();
 }
 
 #[test]
@@ -362,7 +385,7 @@ fn queued_authentication_is_observed_before_the_blocking_worker_runs() {
         cfg.dialect = CarLifeDialect::CarWithEncrypted41;
         let state = Arc::new(Mutex::new(Session::new(cfg.dialect)));
         let cmd = tokio::spawn(run(stream, events, Arc::new(Mutex::new((1280,720))),
-            DisplayRequest::new(ReceiverDisplay::default()), cfg, state.clone(), Arc::new(Notify::new()), false));
+            DisplayRequest::new(ReceiverDisplay::default()), cfg, state.clone(), Arc::default(), false));
         assert_eq!(frame(&mut peer).await.0, CMD_HU_PROTOCOL_VERSION);
         send(&mut peer, CMD_VERSION_MATCH_STATUS, &[8,1]).await;
         assert_eq!(frame(&mut peer).await.0, CMD_HU_STATISTIC_INFO);

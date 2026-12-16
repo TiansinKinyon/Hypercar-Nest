@@ -95,6 +95,13 @@ internal object MiAutoBridge {
     fun acquireFrame(generation: Long): Long = HudSourceWrites.tryAcquireIfCurrent { frameGeneration() == generation }
     fun releaseFrame(stamp: Long) = HudSourceWrites.release(stamp)
 
+    fun frameSize(generation: Long): Pair<Int, Int>? {
+        val frame = active.get()?.frame()?.takeIf { it.generation == generation } ?: return null
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size, options)
+        return options.outWidth to options.outHeight
+    }
+
     fun snapshot(generation: Long): Bitmap? {
         val frame = active.get()?.takeIf { it.connected }?.frame()?.takeIf { it.generation == generation } ?: return null
         val bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size) ?: return null
