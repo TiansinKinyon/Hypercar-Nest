@@ -37,6 +37,8 @@ internal object CarLinkBridge {
     const val MIAUTO_AUDIO_IP_CALL = 5
     const val MIAUTO_AUDIO_RING = 6
     const val OPENHC_STATUS = 16
+    const val OPENHC_TOUCH = 23
+    const val OPENHC_TOUCH_READY = "openHcTouchReady"
     const val CAP_OPENHC_STATUS = 1 shl 1
     const val OPENHC_KEYS_READY = 1
     const val OPENHC_ASSISTANT_ACTIVE = 1 shl 1

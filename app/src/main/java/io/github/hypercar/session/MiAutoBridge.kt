@@ -35,6 +35,8 @@ import kotlin.math.roundToLong
 /** The Binder connection is owned by the CarPlay video session, including on engine replacement. */
 internal object MiAutoBridge {
     private val active = AtomicReference<Session?>()
+    fun sleepingTouchTarget(packageName: String?): Session? =
+        active.get()?.takeIf { it.packageName == packageName && it.canBridgeTouch() }
     @Volatile private var openHcCallArm: Pair<Long, Long>? = null
 
     fun armOpenHcCall(engine: Long, token: Long) { openHcCallArm = engine to token }
@@ -136,6 +138,15 @@ internal object MiAutoBridge {
         private var miAutoFocus = emptyMap<Int, Int>()
         @Volatile private var openHcKeysReady: Boolean? = null
         private var openHcAssistantActive = false
+        @Volatile private var touchReady = false
+
+        fun canBridgeTouch() = openHc && touchReady && connected &&
+            context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false
+
+        fun forwardTouch(display: Int, event: android.view.MotionEvent) {
+            if (touchReady && connected)
+                sendRaw(Wire.OPENHC_TOUCH, display, data = Bundle().apply { putParcelable("motion", event) })
+        }
         private val audioToken = RustCoreBridge.nativeVoiceKeyToken()
         private var assistantFormat: Pair<Int, Int>? = null
         private val assistantStop = Runnable { stopAssistantAudio() }
@@ -247,6 +258,7 @@ internal object MiAutoBridge {
             if (msg.sendingUid != uid || closed || active.get() !== this || !current() ||
                 remote?.generation !== generation) return true
             if (msg.what == Wire.READY && msg.arg1 == Wire.VERSION) {
+                touchReady = openHc && msg.data.getBoolean(Wire.OPENHC_TOUCH_READY)
                 attached = true
                 main.removeCallbacks(attachDeadline)
                 night?.let { send(Wire.NIGHT, if (it) 1 else 0) }

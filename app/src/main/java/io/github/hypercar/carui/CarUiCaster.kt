@@ -999,6 +999,8 @@ object CarUiCaster {
             val service = displayService
             var downTime = 0L
             var injectedCancel: CarTouchFrame? = null
+            // Keep the entire gesture on one route, even if the phone wakes mid-swipe.
+            var touchBridge: io.github.hypercar.session.MiAutoBridge.Session? = null
             fun displayCurrent() = lifecycle.isCurrent(ticket) && running && displayId == id &&
                 service != null && service === SpikeShell.userServiceBinder
             fun inputCurrent(): Boolean {
@@ -1008,7 +1010,7 @@ object CarUiCaster {
             }
             fun cancelInjectedTouch() {
                 if (displayCurrent()) {
-                    injectedCancel?.let { injectAppTouch(id, it, downTime, SystemClock.uptimeMillis()) }
+                    injectedCancel?.let { injectAppTouch(id, it, downTime, SystemClock.uptimeMillis(), touchBridge) }
                 }
                 injectedCancel = null
                 downTime = 0L
@@ -1022,9 +1024,12 @@ object CarUiCaster {
                             return@execute
                         }
                         val now = SystemClock.uptimeMillis()
-                        if (frame.masked == MotionEvent.ACTION_DOWN) downTime = now
+                        if (frame.masked == MotionEvent.ACTION_DOWN) {
+                            downTime = now
+                            touchBridge = io.github.hypercar.session.MiAutoBridge.sleepingTouchTarget(appComponent?.packageName)
+                        }
                         if (downTime != 0L) {
-                            injectAppTouch(id, frame, downTime, now)
+                            injectAppTouch(id, frame, downTime, now, touchBridge)
                             injectedCancel = frame.cancelAfter()
                             if (injectedCancel == null) downTime = 0L
                         }
@@ -1057,10 +1062,11 @@ object CarUiCaster {
         )
     }
 
-    private fun injectAppTouch(id: Int, frame: CarTouchFrame, downTime: Long, eventTime: Long) {
+    private fun injectAppTouch(id: Int, frame: CarTouchFrame, downTime: Long, eventTime: Long,
+                               bridge: io.github.hypercar.session.MiAutoBridge.Session?) {
         val event = frame.obtain(downTime, eventTime)
         try {
-            SpikeShell.touchEvent(id, event)
+            if (bridge != null) bridge.forwardTouch(id, event) else SpikeShell.touchEvent(id, event)
         } finally {
             event.recycle()
         }
