@@ -1604,6 +1604,17 @@ pub(crate) fn emit_microphone_pcm(owner:u64, token:u64, pcm:&[u8], rate:u32, end
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMiAutoAssistantMic(
+    _env: JNIEnv, _class: JClass, token: jlong, active: jboolean,
+) -> jboolean {
+    if token > 0 && ENGINE.lock().as_ref().is_some_and(|h|
+        !h.shutdown.requested() && h.voice_input.token == token as u64 &&
+        h.source_tx.send(engine::SourceEvent::MiAutoAssistantMic(active != JNI_FALSE)).is_ok()) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCancelMicrophone(
     _env:JNIEnv,_class:JClass,token:jlong,
 )->jboolean {

@@ -311,7 +311,7 @@ pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watc
     stop: impl std::future::Future<Output=()>, trigger: &Arc<ProbeControl>, generation: u64) -> IndependentResult {
     let mut id = None;
     let mut refused = false;
-    let result = self.sample(input, rx, stop, trigger, generation, Duration::from_secs(20), false, None, || true, |event| match event {
+    let result = self.sample(input, rx, stop, trigger, generation, Duration::from_secs(20), false, false, None, || true, |event| match event {
         Allocation::Proposed(stream) => id = Some(stream),
         Allocation::Refused => refused = true,
     }).await;
@@ -332,7 +332,7 @@ pub(crate) async fn capture_independent(&self, input: InputStream, rx: &mut watc
 }
 
 pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,stop:impl std::future::Future<Output=()>,trigger:&Arc<ProbeControl>,generation:u64,
-    limit:Duration,learn_sender_port:bool,duplex:Option<crate::aux_audio::duplex::Grant<'_>>,valid:impl Fn()->bool,mut allocated:impl FnMut(Allocation))->Result<Stats,String>{
+    limit:Duration,learn_sender_port:bool,winplay:bool,duplex:Option<crate::aux_audio::duplex::Grant<'_>>,valid:impl Fn()->bool,mut allocated:impl FnMut(Allocation))->Result<Stats,String>{
     let Self { control, factory, shared, host, port } = *self;
     tokio::pin!(stop);
     let generation_valid = || trigger.generation() == generation && valid();
@@ -340,7 +340,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     let peer=host.trim_matches(['[',']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>().map(normalized).map_err(|_|"probe requires numeric car IP")?;
     let mut decoder=Decoder::new(input.format()).map_err(|e|e.to_string())?;
     let data=factory.open_udp(host,0).ok_or("network-bound receive socket unavailable")?;
-    let ctrl=if matches!(input, InputStream::Independent(_)) {
+    let ctrl=if matches!(input, InputStream::Independent(_)) || (winplay && trigger.self_asr) {
         Some(factory.open_udp(host,0).ok_or("network-bound control socket unavailable")?)
     } else { None };
     let data_port=data.local_addr().map_err(|e|e.to_string())?.port();
@@ -387,7 +387,11 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         // A valid late SETUP still occupies main audio until its scoped cleanup ACK.
         if advertised_port.is_some() { control.udp_media.set(input.kind(), true); }
         if !generation_valid() { return Err("capture cancelled during SETUP".into()); }
-        let mut output = if let (Some(grant), Some(port)) = (duplex, advertised_port) {
+        // WinPlay starts the uplink only after decrypting downlink audio. Never
+        // share a nonce sequence with the CarWith duplex sender.
+        let prime = winplay && trigger.self_asr && duplex.is_none() && matches!(input, InputStream::Shared(_));
+        let mut primer = None;
+        let mut output = if let Some(port) = advertised_port.filter(|_| duplex.is_some() || prime) {
             let mut address = std::net::SocketAddr::new(peer, port);
             match (&mut address, data.local_addr()) {
                 (std::net::SocketAddr::V4(v4), Ok(local)) if local.is_ipv6() => {
@@ -401,11 +405,18 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 _ => {}
             }
             let sync = stream.get("controlPort").and_then(crate::airplay::valid_port);
-            if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
+            if prime {
+                let payload = match input.format() {
+                    InputFormat::Opus16 | InputFormat::Opus24 => vec![0xf8,0xff,0xfe],
+                    _ => vec![0; (input.format().rate()/50*2) as usize],
+                };
+                primer = Some((address, crate::airplay::stream_key(shared,id as u64), payload, 0u64));
+                None
+            } else if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
                 crate::emit_log("CARWITH-VR: shared type100 unexpected spf, defer reply");
                 None
             } else {
-                crate::aux_audio::duplex::Sender::new(grant, address, sync, crate::airplay::stream_key(shared,id as u64), input.format())
+                crate::aux_audio::duplex::Sender::new(duplex.unwrap(), address, sync, crate::airplay::stream_key(shared,id as u64), input.format())
                     .map_err(|e| crate::emit_log(&format!("CARWITH-VR: shared type100 output unavailable: {e}"))).ok()
             }
         } else { None };
@@ -430,8 +441,20 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 if stats.authenticated==0&&started.elapsed()>=Duration::from_secs(5){return Err("no authenticated microphone RTP within 5s".into());}
                 if stats.authenticated>0&&last_packet.elapsed()>=Duration::from_secs(3){return Err("microphone RTP idle 3s".into());}
             },
-            scheduled=reply_tick.tick(), if output.is_some()=>{
+            scheduled=reply_tick.tick(), if output.is_some() || primer.is_some()=>{
                 if !generation_valid() { return Err("capture ownership changed".into()); }
+                if let Some((address,key,payload,seq)) = primer.as_mut() {
+                    let mut header = [0u8;12];
+                    header[0] = 0x80;
+                    header[1] = 100 | if *seq == 0 {0x80} else {0};
+                    header[2..4].copy_from_slice(&(*seq as u16).to_be_bytes());
+                    header[4..8].copy_from_slice(&((*seq as u32).wrapping_mul(input.format().rate()/50)).to_be_bytes());
+                    let packet = crate::audio_out::seal_audio_rtp(key,*seq,&header,payload);
+                    data.send_to(&packet,*address).await.map_err(|e|format!("WinPlay mic downlink: {e}"))?;
+                    if *seq == 0 { crate::emit_log("MIC-PROBE: WinPlay silent downlink started"); }
+                    *seq += 1;
+                    continue;
+                }
                 let periods = 1 + scheduled.elapsed().as_millis() as u32 / 20;
                 if let Err(e) = output.as_mut().unwrap().tick(&data, rx, generation, periods) {
                     crate::emit_log(&format!("CARWITH-VR: shared type100 output failed, defer unsent reply: {e}"));
@@ -768,7 +791,7 @@ mod tests {
             let session = InputSession { control: &client, factory: &Factory, shared: &[7;32], host: "127.0.0.1", port: 7000 };
             let mut id = None;
             let stream = InputStream::Independent(format);
-            let result = session.sample(stream, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, None, || true, |event| {
+            let result = session.sample(stream, &mut rx, std::future::pending(), &input, generation, Duration::from_millis(250), false, false, None, || true, |event| {
                 if let Allocation::Proposed(stream) = event { id = Some(stream); }
             }).await;
             if let Some(id) = id { close(&client, stream, id).await.unwrap(); }

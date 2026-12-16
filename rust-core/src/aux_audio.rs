@@ -1848,7 +1848,8 @@ impl Session {
         let independent = mic_probe::independent_format(&self.info).map(InputStream::Independent);
         let capture = mic_probe::InputSession { control: &self.control, factory: self.factory.as_ref(),
             shared: &self.shared, host: &self.params.car_ip, port: self.params.airplay_port };
-        let learn_sender_port = crate::airplay::is_diplay_receiver(&self.info);
+        let learn_sender_port = crate::airplay::is_diplay_receiver(&self.info)
+            || self.params.head_unit_profile == "winplay";
         crate::emit_log(&format!("MIC-PROBE: armed declared shared type100 {format:?}; waiting for an explicit capture request"));
         let mut cleanup = Cleanup::default();
         let mut voice_wait = None;
@@ -1979,7 +1980,8 @@ impl Session {
                 let duplex = trigger.carwith.as_ref().map(|_| duplex::Grant {
                     input: mix_input, generation, resource: &self.resource, lease: &lease, stopping: &stop.requested,
                 });
-                capture.sample(input, &mut rx, stop.wait(), &trigger, generation, Duration::from_secs(20), learn_sender_port, duplex, valid, |event| {
+                capture.sample(input, &mut rx, stop.wait(), &trigger, generation, Duration::from_secs(20), learn_sender_port,
+                    self.params.head_unit_profile == "winplay", duplex, valid, |event| {
                     let id = match event { mic_probe::Allocation::Proposed(id) => Some(id), mic_probe::Allocation::Refused => None };
                     allocated[index(Kind::Speech)].store(id.is_some(), Ordering::Release);
                     cleanup.shared_input = id.map(|id| (input, id));

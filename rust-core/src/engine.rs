@@ -51,6 +51,7 @@ pub enum SourceEvent {
     RequestViewArea(crate::display_layout::ViewRequest),
     OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
+    MiAutoAssistantMic(bool),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
     PhoneMediaBoundary { at: std::time::Instant },
@@ -555,6 +556,11 @@ pub async fn run_engine(
                         }
                         Some(SourceEvent::CarWithTouch(t)) => {
                             if let Some(hub) = &carwith_hub { hub.inject_touch_report(&t); }
+                        }
+                        Some(SourceEvent::MiAutoAssistantMic(active)) => {
+                            if miauto_voice {
+                                if let Some(mic) = &microphone_cancel { mic.request(active); }
+                            }
                         }
                         Some(SourceEvent::CancelSelfAsr(id)) => {
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}

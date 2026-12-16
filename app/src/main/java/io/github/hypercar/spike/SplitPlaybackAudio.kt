@@ -104,6 +104,26 @@ internal class SplitPlaybackAudio {
             policyClass.getMethod("createAudioRecordSink", mixClass, AudioRecord.Builder::class.java)
         } catch (_: NoSuchMethodException) { null }
 
+        // Older AudioPolicy.createAudioRecordSink(mix) drops the service context.
+        // Bind only to our registered mix, never the device-wide submix at address 0.
+        @android.annotation.SuppressLint("MissingPermission")
+        private fun contextualRecord(mix: Any): AudioRecord {
+            val address = mixClass.getMethod("getRegistration").invoke(mix) as String
+            check(address.isNotBlank() && address != "0") { "missing policy mix address" }
+            val attributes = AudioAttributes.Builder()
+            AudioAttributes.Builder::class.java.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+                .invoke(attributes, 8) // REMOTE_SUBMIX
+            AudioAttributes.Builder::class.java.getMethod("addTag", String::class.java)
+                .invoke(attributes, "addr=$address")
+            val input = AudioFormat.Builder(format).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
+            val builder = AudioRecord.Builder().setAudioFormat(input).setBufferSizeInBytes(
+                maxOf(38400, AudioRecord.getMinBufferSize(48000, input.channelMask, input.encoding)))
+            AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(builder, shell)
+            AudioRecord.Builder::class.java.getMethod("setAudioAttributes", AudioAttributes::class.java)
+                .invoke(builder, attributes.build())
+            return builder.build()
+        }
+
         fun open(rule: PlaybackUidRule): PlaybackCaptureInput<AudioRecord> {
             val cleanup = PlaybackCaptureCleanup()
             try {
@@ -148,7 +168,7 @@ internal class SplitPlaybackAudio {
                     val recordBuilder = AudioRecord.Builder()
                     AudioRecord.Builder::class.java.getMethod("setContext", Context::class.java).invoke(recordBuilder, shell)
                     contextualSink.invoke(policy, mix, recordBuilder)
-                } else policyClass.getMethod("createAudioRecordSink", mixClass).invoke(policy, mix)
+                } else contextualRecord(mix)
                 val record = sink as? AudioRecord ?: error("policy sink unavailable")
                 cleanup.own { record.release() }
                 cleanup.own { record.stop() }

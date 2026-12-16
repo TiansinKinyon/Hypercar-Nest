@@ -146,6 +146,7 @@ internal object MiAutoBridge {
         private var lastGpsTimestamp = Long.MIN_VALUE
         private var lastGpsSentAt = -500L
         @Volatile private var recording = false
+        private var assistantMicRequested = false
         @Volatile private var micStarted = false
         @Volatile private var cue: NavigationCue? = null
         @Volatile private var cueAt = 0L
@@ -280,13 +281,17 @@ internal object MiAutoBridge {
                             number = msg.data.getString("number")?.takeIf(String::isNotBlank),
                             name = msg.data.getString("name")?.takeIf(String::isNotBlank))
                     }
+                    syncAssistantMic()
                     if (openHc && state != Iap2CallState.ACTIVE) {
                         stopCallAudio()
                         retryCallAt = 0L
                         callOffers = 0
                     }
                 }
-                Wire.RECORDING -> recording = linked && msg.arg1 != 0
+                Wire.RECORDING -> {
+                    recording = linked && msg.arg1 != 0
+                    syncAssistantMic()
+                }
                 Wire.LINK -> updateCarLink(msg.arg1 != 0)
                 Wire.MIAUTO_PHONE_STATE -> if (!openHc && linkedToPhone) {
                     val previous = miAutoPhoneFlags
@@ -297,6 +302,7 @@ internal object MiAutoBridge {
                         ?: Iap2CallState.ACTIVE.takeIf { msg.arg1 and Wire.MIAUTO_VOIP_CALL != 0 }
                     miAutoReportedCall = miAutoReportedCall?.takeIf { it.state == fallback }
                         ?: fallback?.let { Iap2CallReport(it, id = MiAutoSource.ID) }
+                    syncAssistantMic()
                     if (previous != msg.arg1) {
                         val assistant = msg.arg1 and Wire.MIAUTO_ASSISTANT_ACTIVE != 0
                         if (assistant && audioTaken != true &&
@@ -406,9 +412,27 @@ internal object MiAutoBridge {
             })
         }
 
+        // The recorder and its purpose arrive independently. Request a state, never
+        // toggle: a steering-wheel key may already have opened the same capture.
+        @Synchronized private fun syncAssistantMic() {
+            if (openHc) return
+            val flags = miAutoPhoneFlags ?: 0
+            // Some ICCOA versions report voice=false even during assistant dictation.
+            val assistantRecorder = flags and Wire.MIAUTO_RECORDING_ASSISTANT != 0 ||
+                (flags and Wire.MIAUTO_RECORDING_CALL != 0 &&
+                    flags and Wire.MIAUTO_ASSISTANT_ACTIVE != 0)
+            val wanted = linkedToPhone && recording && assistantRecorder &&
+                linkedCall() == null && flags and Wire.MIAUTO_VOIP_CALL == 0
+            if (wanted == assistantMicRequested) return
+            val queued = RustCoreBridge.nativeMiAutoAssistantMic(audioToken, wanted)
+            if (queued || !wanted) assistantMicRequested = wanted
+            HyperCarRepo.log("MIAUTO-MIC: car capture requested=$wanted queued=$queued")
+        }
+
         @Synchronized private fun updateCarLink(connected: Boolean) {
             linked = connected
             if (!connected) {
+                syncAssistantMic()
                 val wasPlaying = music?.status == 1
                 music = null
                 call = null
