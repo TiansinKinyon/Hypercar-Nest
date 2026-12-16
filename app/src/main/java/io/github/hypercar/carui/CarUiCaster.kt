@@ -999,6 +999,7 @@ object CarUiCaster {
             val service = displayService
             var downTime = 0L
             var injectedCancel: CarTouchFrame? = null
+            val dispatch = TouchDispatch(appTouchExecutor)
             // Keep the entire gesture on one route, even if the phone wakes mid-swipe.
             var touchBridge: io.github.hypercar.session.MiAutoBridge.Session? = null
             fun displayCurrent() = lifecycle.isCurrent(ticket) && running && displayId == id &&
@@ -1018,10 +1019,10 @@ object CarUiCaster {
             return CarTouchGesture.Target(
                 isCurrent = ::inputCurrent,
                 send = { frame ->
-                    appTouchExecutor.execute {
+                    dispatch.submit(frame.masked == MotionEvent.ACTION_MOVE) {
                         if (!inputCurrent()) {
                             cancelInjectedTouch()
-                            return@execute
+                            return@submit
                         }
                         val now = SystemClock.uptimeMillis()
                         if (frame.masked == MotionEvent.ACTION_DOWN) {
@@ -1035,7 +1036,7 @@ object CarUiCaster {
                         }
                     }
                 },
-                cancel = { appTouchExecutor.execute(::cancelInjectedTouch) },
+                cancel = { dispatch.submit(false, ::cancelInjectedTouch) },
             )
         }
         if (page.map) {

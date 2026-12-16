@@ -4,6 +4,25 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import java.util.concurrent.atomic.AtomicReference
 
+/** One pending MOVE per uninterrupted run. Pointer edges must never be coalesced. */
+internal class TouchDispatch(private val executor: java.util.concurrent.Executor) {
+    private class Slot(var action: Runnable)
+    private var pending: Slot? = null
+
+    @Synchronized fun submit(move: Boolean, action: Runnable) {
+        if (move) pending?.let { it.action = action; return }
+        val slot = Slot(action)
+        pending = if (move) slot else null
+        executor.execute {
+            val next = synchronized(this) {
+                if (pending === slot) pending = null
+                slot.action
+            }
+            next.run()
+        }
+    }
+}
+
 /** The ordered touch snapshot for a single Android action and its changed pointer. */
 internal class CarTouchFrame private constructor(val action: Int, private val points: IntArray) {
     val masked: Int get() = action and MotionEvent.ACTION_MASK

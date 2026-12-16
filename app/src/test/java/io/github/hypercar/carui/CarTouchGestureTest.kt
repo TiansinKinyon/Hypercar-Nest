@@ -12,6 +12,20 @@ import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.concurrent.thread
 
 class CarTouchGestureTest {
+    @Test fun stalledBridgeCoalescesMovesButPreservesEveryPointerBoundary() {
+        val tasks = mutableListOf<Runnable>()
+        val seen = mutableListOf<Int>()
+        val queue = TouchDispatch { tasks.add(it) }
+        repeat(10) { edge ->
+            queue.submit(false) { seen.add(-edge) }
+            repeat(10000) { move -> queue.submit(true) { seen.add(move) } }
+        }
+        queue.submit(false) { seen.add(-10) }
+        assertEquals(21, tasks.size)
+        tasks.forEach { it.run() }
+        assertEquals((0..9).flatMap { listOf(-it, 9999) } + -10, seen)
+    }
+
     private fun frame(action: Int) = requireNotNull(CarTouchFrame.fromNative(action, intArrayOf(0, 30, 90)))
 
     @Test fun pageChangesCancelTheOriginalTargetAndRouteFreshGesturesToTheVisiblePage() {
